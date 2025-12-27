@@ -6,6 +6,12 @@ import { LogOut } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { db } from '../firebase';
 import { collection, addDoc, query, where, onSnapshot, serverTimestamp } from 'firebase/firestore';
+import AreaSnapshotCard from '../components/dashboard/AreaSnapshotCard';
+import MapLegend from '../components/dashboard/MapLegend';
+import IssueDetailPanel from '../components/dashboard/IssueDetailPanel';
+import MyIssuesModal from '../components/dashboard/MyIssuesModal';
+import EmergencyOverlay from '../components/dashboard/EmergencyOverlay';
+import { useUserLocation } from '../hooks/useUserLocation';
 
 const UserDashboard = ({ onNavigate }) => {
     // State
@@ -22,6 +28,51 @@ const UserDashboard = ({ onNavigate }) => {
         area: '',
         description: ''
     });
+
+    // New State for Dashboard Upgrade
+    const [selectedIssue, setSelectedIssue] = useState(null);
+    const [emergencyMode, setEmergencyMode] = useState(false);
+    const [showMyIssues, setShowMyIssues] = useState(false);
+    const [snapshotExpanded, setSnapshotExpanded] = useState(true);
+    const [currentAreaName, setCurrentAreaName] = useState('Sector 6, Bhilai');
+    const [areaHealth, setAreaHealth] = useState(65);
+    const [showOnboardingHint, setShowOnboardingHint] = useState(true);
+
+    // Location Hook
+    const { location: userCoords, areaName: detectedArea, loading: locationLoading } = useUserLocation();
+
+    // Effect to update area and health based on detection
+    useEffect(() => {
+        if (detectedArea) {
+            setCurrentAreaName(detectedArea);
+
+            // Mock dynamic health score based on area name hash
+            const hash = detectedArea.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
+            const mockScore = 50 + (hash % 40); // Randomish score between 50-90
+            setAreaHealth(mockScore);
+        }
+    }, [detectedArea]);
+
+    // Focus map on user location once loaded
+    useEffect(() => {
+        if (mapLoaded && mapInstance.current && userCoords && !selectedIssue) {
+            mapInstance.current.panTo(userCoords);
+            // Add "You are here" marker if not exists
+            new window.google.maps.Marker({
+                position: userCoords,
+                map: mapInstance.current,
+                title: "Your Location",
+                icon: {
+                    path: window.google.maps.SymbolPath.CIRCLE,
+                    scale: 8,
+                    fillColor: "#4285F4",
+                    fillOpacity: 1,
+                    strokeColor: "white",
+                    strokeWeight: 2,
+                },
+            });
+        }
+    }, [mapLoaded, userCoords]);
 
     const { currentUser, logout } = useAuth();
 
@@ -74,13 +125,43 @@ const UserDashboard = ({ onNavigate }) => {
     }, [currentUser]);
 
     // Update markers when map is loaded and complaints change
+    // Update markers when map is loaded and complaints change
     useEffect(() => {
         if (mapLoaded && mapInstance.current && complaints.length > 0) {
             // Re-add markers (simplified)
             complaints.forEach(c => addMarker(c));
+
+            // Check for Chronic Zones (Mock Logic)
+            // If more than 3 issues are within small area, draw a red circle
+            // For demo: just draw one around the first cluster or mocked location
+            new window.google.maps.Circle({
+                strokeColor: "#FF0000",
+                strokeOpacity: 0.8,
+                strokeWeight: 2,
+                fillColor: "#FF0000",
+                fillOpacity: 0.35,
+                map: mapInstance.current,
+                center: { lat: 21.1938, lng: 81.3509 }, // Center of Bhilai
+                radius: 500,
+            });
         }
         updateChart(complaints);
     }, [mapLoaded, complaints]);
+
+    // Random Risk Alert (Demo - System Driven)
+    useEffect(() => {
+        const timer = setTimeout(() => {
+            // Trigger System Alert
+            setAlertData({
+                title: "⚠️ Weather Alert",
+                message: "Heavy rainfall predicted in next 4 hours. Drainage overflow risk High."
+            });
+            setShowAlertBanner(true);
+            setEmergencyMode(true); // Automatically enable emergency mode based on system alert
+        }, 15000); // Show after 15s
+
+        return () => clearTimeout(timer);
+    }, []);
 
     const initMap = () => {
         if (!window.google) return;
@@ -103,31 +184,11 @@ const UserDashboard = ({ onNavigate }) => {
             zoomControl: true,
         });
 
+        // Initial center is set to Bhilai via constants above.
+        // User location updates are handled by the useEffect dependent on `userCoords` hook.
+
         if (navigator.geolocation) {
-            navigator.geolocation.getCurrentPosition(
-                (position) => {
-                    const pos = {
-                        lat: position.coords.latitude,
-                        lng: position.coords.longitude,
-                    };
-                    mapInstance.current.setCenter(pos);
-                    mapInstance.current.setZoom(15);
-                    new window.google.maps.Marker({
-                        position: pos,
-                        map: mapInstance.current,
-                        title: "Your Location",
-                        icon: {
-                            path: window.google.maps.SymbolPath.CIRCLE,
-                            scale: 10,
-                            fillColor: "#4285F4",
-                            fillOpacity: 1,
-                            strokeColor: "white",
-                            strokeWeight: 2,
-                        },
-                    });
-                },
-                () => console.warn("Geolocation failed")
-            );
+            // Redundant handled by hook, but kept for legacy direct map init if hook is delayed
         }
     };
 
@@ -148,25 +209,13 @@ const UserDashboard = ({ onNavigate }) => {
             animation: window.google.maps.Animation.DROP
         });
 
-        const contentString = `
-            <div style="color: black; padding: 5px;">
-                <h4 style="margin-bottom: 5px;">${complaint.type}</h4>
-                <p><strong>Area:</strong> ${complaint.area}</p>
-                <p><strong>Status:</strong> ${complaint.status}</p>
-                <p>${complaint.description}</p>
-            </div>
-        `;
-
-        const infowindow = new window.google.maps.InfoWindow({
-            content: contentString,
-        });
-
+        // Click handler now opens the Side Panel
         marker.addListener("click", () => {
-            infowindow.open({
-                anchor: marker,
-                map: mapInstance.current,
-                shouldFocus: false,
+            setSelectedIssue({
+                ...complaint,
+                aiInsight: null // Force re-generation or use existing
             });
+            mapInstance.current.panTo(marker.getPosition());
         });
     };
 
@@ -265,7 +314,12 @@ const UserDashboard = ({ onNavigate }) => {
                 message: `Repeated issue detected in ${newC.area} (${count} reports recently).`
             });
             setShowAlertBanner(true);
-            setTimeout(() => setShowAlertBanner(false), 8000);
+            setEmergencyMode(true); // Auto-trigger emergency on high frequency
+            setTimeout(() => {
+                setShowAlertBanner(false);
+                // Optional: keep emergency mode on or turn off after delay. 
+                // For demo, we keep it on to emphasize the risk until resolved.
+            }, 8000);
         }
     };
 
@@ -357,9 +411,40 @@ const UserDashboard = ({ onNavigate }) => {
 
     return (
         <div className="user-dashboard-container">
+            {/* Emergency Mode Overlay */}
+            <EmergencyOverlay active={emergencyMode} />
+
+            {/* Area Snapshot Card */}
+            <AreaSnapshotCard
+                area={currentAreaName}
+                issueCount={complaints.filter(c => c.status !== 'Resolved').length}
+                highSeverityCount={complaints.filter(c => c.type === 'Drain Overflow' || c.priority === 'High').length}
+                healthScore={areaHealth}
+                expanded={snapshotExpanded}
+                onToggle={() => setSnapshotExpanded(!snapshotExpanded)}
+                isLiveLocation={!!userCoords}
+            />
+
+            {/* Map Legend */}
+            <MapLegend />
+
+            {/* Side Panel for Issue Details */}
+            <IssueDetailPanel
+                issue={selectedIssue}
+                onClose={() => setSelectedIssue(null)}
+            />
+
+            {/* My Issues Modal */}
+            {showMyIssues && (
+                <MyIssuesModal
+                    issues={complaints.filter(c => c.userId === currentUser?.uid)}
+                    onClose={() => setShowMyIssues(false)}
+                />
+            )}
+
             {/* Alert Banner */}
             {showAlertBanner && (
-                <div id="alert-banner" className="alert-banner">
+                <div id="alert-banner" className="alert-banner" style={{ zIndex: 60 }}>
                     <i className="fas fa-exclamation-triangle"></i>
                     <div className="alert-content">
                         <h4 id="alert-title">{alertData.title}</h4>
@@ -380,6 +465,10 @@ const UserDashboard = ({ onNavigate }) => {
                         <span className="text-sm font-semibold tracking-widest text-slate-300 uppercase">CivicPulse Bhilai</span>
                     </div>
                     <div style={{ display: 'flex', gap: '10px' }}>
+                        {/* Emergency Toggle Removed - System Controlled Only */}
+                        <button className="btn-secondary" onClick={() => setShowMyIssues(true)}>
+                            <i className="fas fa-clipboard-list"></i> My Issues
+                        </button>
                         <button id="toggle-dashboard" className="btn-secondary" onClick={() => setShowDashboardPanel(true)}>
                             <i className="fas fa-chart-pie"></i> Dashboard
                         </button>
@@ -401,6 +490,27 @@ const UserDashboard = ({ onNavigate }) => {
                     <span>Report Issue</span>
                 </button>
             </div>
+
+            {/* First-Time User Guidance Overlay */}
+            {showOnboardingHint && (
+                <div className="absolute bottom-28 right-8 z-50 animate-bounce cursor-pointer max-w-xs" onClick={() => setShowOnboardingHint(false)}>
+                    <div className="bg-cyan-500 text-white p-3 rounded-lg shadow-lg relative border border-cyan-400">
+                        <div className="absolute -bottom-2 right-6 w-4 h-4 bg-cyan-500 transform rotate-45 border-b border-r border-cyan-400"></div>
+                        <div className="flex items-start gap-3">
+                            <i className="fas fa-lightbulb text-yellow-300 text-lg mt-0.5"></i>
+                            <div>
+                                <h4 className="font-bold text-sm">New to CivicPulse?</h4>
+                                <p className="text-xs opacity-90 leading-tight mt-1">
+                                    Click <strong>+ Report Issue</strong> to contribute, or tap any <span className="text-red-200 font-bold">● marker</span> on the map to see AI insights!
+                                </p>
+                            </div>
+                            <button className="text-white/70 hover:text-white" onClick={(e) => { e.stopPropagation(); setShowOnboardingHint(false); }}>
+                                <i className="fas fa-times"></i>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
 
             {/* Report Modal */}
             {showReportModal && (
