@@ -4,6 +4,16 @@ import Chart from 'chart.js/auto';
 import logo from '../assets/logo.jpg';
 import { db } from '../firebase';
 import { collection, query, onSnapshot, updateDoc, doc, addDoc, serverTimestamp, orderBy, deleteDoc } from 'firebase/firestore';
+import * as XLSX from 'xlsx';
+import { jsPDF } from 'jspdf';
+import useSpeechToText from '../hooks/useSpeechToText';
+import { useAuth } from '../context/AuthContext';
+
+import { useAdminSettings } from '../hooks/useAdminSettings';
+import FilterModal from '../components/dashboard/FilterModal';
+import ShareModal from '../components/dashboard/ShareModal';
+import autoTable from 'jspdf-autotable';
+
 
 const AdminDashboard = ({ onNavigate }) => {
     const [activeSection, setActiveSection] = useState('overview');
@@ -18,6 +28,116 @@ const AdminDashboard = ({ onNavigate }) => {
     const [issues, setIssues] = useState([]);
     const [notifications, setNotifications] = useState([]);
     const [showNotifications, setShowNotifications] = useState(false);
+    const [selectedIssue, setSelectedIssue] = useState(null); // For Map Interaction
+    const [searchTerm, setSearchTerm] = useState('');
+    const [debouncedSearch, setDebouncedSearch] = useState('');
+
+    const { currentUser } = useAuth();
+    const { settings, saveSettings, loading: settingsLoading } = useAdminSettings();
+    const [localSettings, setLocalSettings] = useState({ itemsPerPage: 10, emailAlerts: true, repeatedAlerts: true });
+
+    // Filter & Share State
+    const [isFilterModalOpen, setIsFilterModalOpen] = useState(false);
+    const [isShareModalOpen, setIsShareModalOpen] = useState(false);
+    const [filterState, setFilterState] = useState({
+        type: 'All',
+        status: 'All',
+        priority: 'All',
+        area: 'All',
+        dateRange: { start: '', end: '' }
+    });
+
+    // New State for Reports Today View
+    const [showTodaysReports, setShowTodaysReports] = useState(false);
+
+    // Sync local settings with remote when loaded
+    useEffect(() => {
+        if (!settingsLoading && settings) {
+            setLocalSettings(settings);
+        }
+    }, [settings, settingsLoading]);
+
+    // Calculate Display Name and Initials
+    const displayName = currentUser?.displayName || currentUser?.email?.split('@')[0] || 'Admin User';
+    const initials = displayName
+        .split(' ')
+        .map(n => n[0])
+        .join('')
+        .toUpperCase()
+        .slice(0, 2);
+
+    // Debounce Search
+    useEffect(() => {
+        const timer = setTimeout(() => setDebouncedSearch(searchTerm), 300);
+        return () => clearTimeout(timer);
+    }, [searchTerm]);
+
+    // Global Search Filter
+    // Global Search & Advanced Filter Logic
+    const filteredIssues = React.useMemo(() => {
+        return issues.filter(issue => {
+            // 1. Text Search
+            if (debouncedSearch) {
+                const lowerTerm = debouncedSearch.toLowerCase().trim();
+                const matchesSearch = issue.id.toLowerCase().includes(lowerTerm) ||
+                    (issue.area && issue.area.toLowerCase().includes(lowerTerm));
+                if (!matchesSearch) return false;
+            }
+
+            // 2. Type Filter
+            if (filterState.type !== 'All' && issue.type !== filterState.type) return false;
+
+            // 3. Status Filter
+            if (filterState.status !== 'All' && issue.status !== filterState.status) return false;
+
+            // 4. Priority Filter
+            if (filterState.priority !== 'All' && issue.priority !== filterState.priority) return false;
+
+            // 5. Area Filter
+            if (filterState.area !== 'All' && issue.area !== filterState.area) return false;
+
+            // 6. Date Range Filter
+            if (filterState.dateRange.start && filterState.dateRange.end) {
+                const issueDate = new Date(issue.rawTimestamp || issue.date);
+                const start = new Date(filterState.dateRange.start);
+                const end = new Date(filterState.dateRange.end);
+                end.setHours(23, 59, 59, 999);
+                if (issueDate < start || issueDate > end) return false;
+            }
+
+            return true;
+        });
+    }, [issues, debouncedSearch, filterState]);
+
+    // Voice Input Hook
+    const { isListening, transcript, startListening, stopListening, isSupported } = useSpeechToText();
+
+    // Effect for Voice Transcript
+    useEffect(() => {
+        if (transcript) {
+            setNewAlert(prev => ({
+                ...prev,
+                message: prev.message ? `${prev.message} ${transcript}` : transcript
+            }));
+        }
+    }, [transcript]);
+
+    // Dynamic Areas Logic
+    const uniqueAreas = React.useMemo(() => {
+        const reportAreas = [...new Set(issues.map(i => i.area).filter(Boolean))];
+        const defaultAreas = [
+            'Sector 1', 'Sector 2', 'Sector 3', 'Sector 4', 'Sector 5',
+            'Sector 6', 'Sector 7', 'Sector 8', 'Sector 9', 'Sector 10',
+            'Civic Centre', 'Nehru Nagar', 'Supela', 'Risali', 'Smriti Nagar', 'Vaishali Nagar'
+        ];
+        // Merge and Deduplicate
+        return ['All Areas', ...new Set([...reportAreas, ...defaultAreas])].sort();
+    }, [issues]);
+
+    // Reports State
+    const [dateRange, setDateRange] = useState({ start: '', end: '' });
+    const [showDatePicker, setShowDatePicker] = useState(false);
+    const [filteredReportData, setFilteredReportData] = useState([]);
 
     // Alerts State
     const [alerts, setAlerts] = useState([]);
@@ -55,30 +175,76 @@ const AdminDashboard = ({ onNavigate }) => {
                     rawTimestamp: data.timestamp
                 };
             });
-            setIssues(allIssues);
 
-            // Calculate trends and stats
+            // --- AI PRIORITY LOGIC ---
+            const areaCounts = {};
+            allIssues.forEach(c => {
+                if (c.status !== 'Resolved') {
+                    const key = `${c.area}-${c.type}`;
+                    areaCounts[key] = (areaCounts[key] || 0) + 1;
+                }
+            });
+            const maxCount = Math.max(...Object.values(areaCounts), 0);
+
+            const enrichedIssues = allIssues.map(c => {
+                // Default priority if not exists
+                if (c.status === 'Resolved') return { ...c, priority: c.priority || 'Low' };
+
+                const count = areaCounts[`${c.area}-${c.type}`] || 0;
+                let priority = 'Low';
+                if (count === maxCount && count > 1) priority = 'Critical';
+                else if (count >= 4) priority = 'High';
+                else if (count >= 2) priority = 'Medium';
+
+                return { ...c, priority };
+            });
+
+            setIssues(enrichedIssues);
+
+            // Calculate trends and stats (Real-time Week-over-Week)
             const now = new Date();
             const oneWeekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+            const twoWeeksAgo = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
 
-            const total = allIssues.length;
-            const pending = allIssues.filter(i => i.status === 'Pending').length;
-            const inProgress = allIssues.filter(i => i.status === 'In Progress').length;
-            const resolved = allIssues.filter(i => i.status === 'Resolved').length;
+            // Helper to get count by status
+            const getCount = (list, status) => status ? list.filter(i => i.status === status).length : list.length;
 
-            // Simple trend: active this week vs total? 
-            // For now, setting trends to 0 to avoid fake data unless we implement historical snapshotting
+            // Helper to calculate percentage trend
+            const calcTrend = (curr, prev) => {
+                if (prev === 0) return curr > 0 ? 100 : 0;
+                return Math.round(((curr - prev) / prev) * 100);
+            };
 
+            // Filter data into periods
+            const currentWeekIssues = enrichedIssues.filter(i => {
+                // Ensure date parsing works for both Timestamp objects and strings
+                const d = i.rawTimestamp && i.rawTimestamp.toDate ? i.rawTimestamp.toDate() : new Date(i.rawTimestamp);
+                return d >= oneWeekAgo && d <= now;
+            });
+
+            const prevWeekIssues = enrichedIssues.filter(i => {
+                const d = i.rawTimestamp && i.rawTimestamp.toDate ? i.rawTimestamp.toDate() : new Date(i.rawTimestamp);
+                return d >= twoWeeksAgo && d < oneWeekAgo;
+            });
+
+            // Calculate Stats
             setStats({
-                total,
-                totalTrend: 0,
-                pending,
-                pendingTrend: 0,
-                inProgress,
-                inProgressTrend: 0,
-                resolved,
-                resolvedTrend: 0,
-                reportsToday: allIssues.filter(i => new Date(i.rawTimestamp).toDateString() === new Date().toDateString()).length
+                total: enrichedIssues.length,
+                totalTrend: calcTrend(currentWeekIssues.length, prevWeekIssues.length),
+
+                pending: getCount(enrichedIssues, 'Pending'),
+                pendingTrend: calcTrend(getCount(currentWeekIssues, 'Pending'), getCount(prevWeekIssues, 'Pending')),
+
+                inProgress: getCount(enrichedIssues, 'In Progress'),
+                inProgressTrend: calcTrend(getCount(currentWeekIssues, 'In Progress'), getCount(prevWeekIssues, 'In Progress')),
+
+                resolved: getCount(enrichedIssues, 'Resolved'),
+                resolvedTrend: calcTrend(getCount(currentWeekIssues, 'Resolved'), getCount(prevWeekIssues, 'Resolved')),
+
+                reportsToday: enrichedIssues.filter(i => {
+                    const d = i.rawTimestamp && i.rawTimestamp.toDate ? i.rawTimestamp.toDate() : new Date(i.rawTimestamp);
+                    return d.toDateString() === now.toDateString();
+                }).length
             });
 
             // Notifications logic could be here
@@ -89,17 +255,19 @@ const AdminDashboard = ({ onNavigate }) => {
         return () => unsubscribe();
     }, []);
 
-    // Fetch Alerts
+    // Fetch Announcements
     useEffect(() => {
-        const q = query(collection(db, "alerts"), orderBy("createdAt", "desc"));
+        const q = query(collection(db, "announcements"), orderBy("createdAt", "desc"));
         const unsubscribe = onSnapshot(q, (snapshot) => {
             const loadedAlerts = snapshot.docs.map(doc => ({
                 id: doc.id,
                 ...doc.data()
             }));
+            // Filter out expired (optional for admin admin view, but good for cleanup)
+            // For now, show all to admin so they can manage history
             setAlerts(loadedAlerts);
         }, (error) => {
-            console.error("Error fetching alerts:", error);
+            console.error("Error fetching announcements:", error);
         });
         return () => unsubscribe();
     }, []);
@@ -108,14 +276,14 @@ const AdminDashboard = ({ onNavigate }) => {
         e.preventDefault();
         try {
             const endTime = new Date();
-            endTime.setHours(endTime.getHours() + parseInt(newAlert.durationHours));
+            endTime.setHours(endTime.getHours() + parseInt(newAlert.durationHours || 24));
 
-            await addDoc(collection(db, "alerts"), {
+            await addDoc(collection(db, "announcements"), {
                 ...newAlert,
                 createdAt: serverTimestamp(),
+                expiresAt: endTime.toISOString(),
                 createdBy: 'Admin',
-                isActive: true,
-                endTime: endTime.toISOString()
+                isActive: true
             });
 
             setNewAlert({
@@ -123,22 +291,22 @@ const AdminDashboard = ({ onNavigate }) => {
                 message: '',
                 type: 'General',
                 priority: 'Normal',
-                area: 'All',
+                area: 'All Areas',
                 durationHours: 24
             });
-            alert("Announcement/Alert Published!");
+            alert("Announcement Published Successfully!");
         } catch (error) {
-            console.error("Error creating alert:", error);
-            alert("Failed to publish alert.");
+            console.error("Error creating announcement:", error);
+            alert("Failed to publish announcement.");
         }
     };
 
     const handleDeleteAlert = async (id) => {
-        if (window.confirm("Are you sure you want to delete this alert?")) {
+        if (window.confirm("Are you sure you want to delete this announcement?")) {
             try {
-                await deleteDoc(doc(db, "alerts", id));
+                await deleteDoc(doc(db, "announcements", id));
             } catch (error) {
-                console.error("Error deleting alert:", error);
+                console.error("Error deleting announcement:", error);
             }
         }
     };
@@ -360,21 +528,31 @@ const AdminDashboard = ({ onNavigate }) => {
                 ]
             });
 
-            // Add markers
-            issues.forEach(issue => {
+            // Add markers (Filter out Resolved issues for the map)
+            const activeIssues = filteredIssues.filter(i => i.status !== 'Resolved');
+
+            activeIssues.forEach(issue => {
                 if (issue.lat && issue.lng) {
-                    new window.google.maps.Marker({
+                    const marker = new window.google.maps.Marker({
                         position: { lat: issue.lat, lng: issue.lng },
                         map: map,
-                        title: issue.type,
+                        title: `${issue.type} - ${issue.area}`, // Better tooltip
                         icon: {
                             path: window.google.maps.SymbolPath.CIRCLE,
-                            scale: 5,
-                            fillColor: issue.type === 'Power Cut' ? '#f59e0b' : issue.type === 'Drain Overflow' ? '#14b8a6' : '#06b6d4',
-                            fillOpacity: 1,
+                            scale: issue.priority === 'Critical' ? 8 : 6, // Larger for critical
+                            fillColor: issue.priority === 'Critical' ? '#dc2626' :
+                                issue.priority === 'High' ? '#ea580c' :
+                                    issue.priority === 'Medium' ? '#ca8a04' : '#16a34a', // Priority Colors
+                            fillOpacity: 0.9,
                             strokeColor: '#ffffff',
-                            strokeWeight: 1
-                        }
+                            strokeWeight: 2
+                        },
+                        animation: issue.priority === 'Critical' ? window.google.maps.Animation.BOUNCE : null
+                    });
+
+                    // Add Click Listener
+                    marker.addListener("click", () => {
+                        setSelectedIssue(issue);
                     });
                 }
             });
@@ -389,10 +567,68 @@ const AdminDashboard = ({ onNavigate }) => {
 
     // Helper to get Issues for tables
     const getFilteredIssues = () => {
-        if (activeSection === 'water') return issues.filter(i => i.type === 'Water Supply');
-        if (activeSection === 'power') return issues.filter(i => i.type === 'Power Cut');
-        if (activeSection === 'drain') return issues.filter(i => i.type === 'Drain Overflow');
-        return issues;
+        if (activeSection === 'water') return filteredIssues.filter(i => i.type === 'Water Supply');
+        if (activeSection === 'power') return filteredIssues.filter(i => i.type === 'Power Cut');
+        if (activeSection === 'drain') return filteredIssues.filter(i => i.type === 'Drain Overflow');
+        return filteredIssues;
+    };
+
+    // --- RECENT ISSUES TABLE ACTIONS ---
+    const handleRecentsExport = (format) => {
+        const dataToExport = filteredIssues.map(i => ({
+            ID: i.id,
+            Type: i.type,
+            Area: i.area,
+            Status: i.status,
+            Priority: i.priority,
+            Date: i.date
+        }));
+
+        if (format === 'csv') {
+            const ws = XLSX.utils.json_to_sheet(dataToExport);
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, ws, "Filtered_Reports");
+            XLSX.writeFile(wb, "CivicPulse_Filtered_Reports.xlsx");
+        } else if (format === 'pdf') {
+            const doc = new jsPDF();
+            doc.text("CivicPulse Bhilai - Filtered Report", 14, 15);
+
+            // Add user info
+            doc.setFontSize(10);
+            doc.text(`Generated by: ${displayName}`, 14, 22);
+            doc.text(`Date: ${new Date().toLocaleDateString()}`, 14, 27);
+
+            const tableColumn = ["ID", "Type", "Area", "Status", "Priority", "Date"];
+            const tableRows = [];
+            dataToExport.forEach(issue => {
+                tableRows.push([
+                    issue.ID.substring(0, 8),
+                    issue.Type,
+                    issue.Area,
+                    issue.Status,
+                    issue.Priority,
+                    issue.Date
+                ]);
+            });
+
+            autoTable(doc, { head: [tableColumn], body: tableRows, startY: 35 });
+            doc.save("CivicPulse_Filtered_Reports.pdf");
+        }
+    };
+
+    const handleShareReport = ({ method, email }) => {
+        // Prepare summary
+        const summary = `Report Summary:\nTotal Issues: ${filteredIssues.length}\nPending: ${filteredIssues.filter(i => i.status === 'Pending').length}\nResolved: ${filteredIssues.filter(i => i.status === 'Resolved').length}`;
+
+        if (method === 'email') {
+            const subject = encodeURIComponent("CivicPulse Bhilai Report");
+            const body = encodeURIComponent(`Here is the report summary:\n\n${summary}\n\nPlease find the detailed report attached (if applicable).\n\nBest,\n${displayName}`);
+            window.location.href = `mailto:${email}?subject=${subject}&body=${body}`;
+        } else {
+            // Copy Link (Simulated)
+            navigator.clipboard.writeText(`https://civicpulse.app/report?id=gen_${Date.now()}`);
+            alert("Link copied to clipboard!");
+        }
     };
 
     // Stats for specific sections
@@ -404,6 +640,73 @@ const AdminDashboard = ({ onNavigate }) => {
             resolved: sectionIssues.filter(i => i.status === 'Resolved').length
         }
     };
+
+    // --- REPORTING FUNCTIONS ---
+
+    // Filter Logic
+    useEffect(() => {
+        if (dateRange.start && dateRange.end) {
+            const start = new Date(dateRange.start);
+            const end = new Date(dateRange.end);
+            end.setHours(23, 59, 59, 999); // End of day
+
+            const filtered = issues.filter(i => {
+                const d = new Date(i.rawTimestamp || i.date);
+                return d >= start && d <= end;
+            });
+            setFilteredReportData(filtered);
+        } else {
+            setFilteredReportData(issues);
+        }
+    }, [issues, dateRange]);
+
+    const handleExportExcel = () => {
+        const dataToExport = filteredReportData.map(i => ({
+            ID: i.id,
+            Type: i.type,
+            Area: i.area,
+            Ward: i.ward,
+            Status: i.status,
+            Priority: i.priority,
+            Date: i.date,
+            Description: i.description
+        }));
+
+        const ws = XLSX.utils.json_to_sheet(dataToExport);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, "Reports");
+        XLSX.writeFile(wb, "CivicPulse_Reports.xlsx");
+    };
+
+    const handleExportPDF = () => {
+        const doc = new jsPDF();
+        doc.text("CivicPulse Bhilai - Detailed Report", 14, 15);
+
+        const tableColumn = ["ID", "Type", "Area", "Status", "Priority", "Date"];
+        const tableRows = [];
+
+        filteredReportData.forEach(issue => {
+            const issueData = [
+                issue.id.substring(0, 8),
+                issue.type,
+                issue.area,
+                issue.status,
+                issue.priority,
+                issue.date
+            ];
+            tableRows.push(issueData);
+        });
+
+        autoTable(doc, {
+            head: [tableColumn],
+            body: tableRows,
+            startY: 20,
+        });
+
+        doc.save("CivicPulse_Reports.pdf");
+    };
+
+
 
     return (
         <div className="admin-dashboard-container">
@@ -483,7 +786,21 @@ const AdminDashboard = ({ onNavigate }) => {
                     <div className="header-right">
                         <div className="search-box">
                             <i className="fas fa-search"></i>
-                            <input type="text" placeholder="Search Issue ID or Area..." id="searchInput" />
+                            <input
+                                type="text"
+                                placeholder="Search Issue ID or Area..."
+                                id="searchInput"
+                                value={searchTerm}
+                                onChange={(e) => setSearchTerm(e.target.value)}
+                            />
+                            {searchTerm && (
+                                <button
+                                    onClick={() => setSearchTerm('')}
+                                    className="text-slate-500 hover:text-white ml-2"
+                                >
+                                    <i className="fas fa-times"></i>
+                                </button>
+                            )}
                         </div>
 
                         <div className="relative">
@@ -532,10 +849,10 @@ const AdminDashboard = ({ onNavigate }) => {
 
                         <div className="user-profile">
                             <div className="user-info">
-                                <div className="user-name">Admin User</div>
+                                <div className="user-name">{displayName}</div>
                                 <div className="user-role">Super Admin</div>
                             </div>
-                            <div className="user-avatar">AU</div>
+                            <div className="user-avatar">{initials}</div>
                         </div>
                     </div>
                 </header>
@@ -619,13 +936,39 @@ const AdminDashboard = ({ onNavigate }) => {
                                 <div className="table-header">
                                     <h3 className="table-title">Recent Issues</h3>
                                     <div className="table-actions">
-                                        <button className="btn btn-secondary">
+                                        <button
+                                            className={`btn btn-secondary ${Object.values(filterState).some(v => v !== 'All' && v !== '') && JSON.stringify(filterState.dateRange) !== JSON.stringify({ start: '', end: '' }) ? 'bg-cyan-900/50 border-cyan-500 text-cyan-400' : ''}`}
+                                            onClick={() => setIsFilterModalOpen(true)}
+                                        >
                                             <i className="fas fa-filter"></i>
                                             Filter
                                         </button>
-                                        <button className="btn btn-secondary">
-                                            <i className="fas fa-download"></i>
-                                            Export
+                                        <button
+                                            className="btn btn-secondary"
+                                            onClick={() => handleRecentsExport('csv')}
+                                            disabled={filteredIssues.length === 0}
+                                            style={{ opacity: filteredIssues.length === 0 ? 0.5 : 1 }}
+                                        >
+                                            <i className="fas fa-file-csv"></i>
+                                            CSV
+                                        </button>
+                                        <button
+                                            className="btn btn-secondary"
+                                            onClick={() => handleRecentsExport('pdf')}
+                                            disabled={filteredIssues.length === 0}
+                                            style={{ opacity: filteredIssues.length === 0 ? 0.5 : 1 }}
+                                        >
+                                            <i className="fas fa-file-pdf"></i>
+                                            PDF
+                                        </button>
+                                        <button
+                                            className="btn btn-secondary"
+                                            onClick={() => setIsShareModalOpen(true)}
+                                            disabled={filteredIssues.length === 0}
+                                            style={{ opacity: filteredIssues.length === 0 ? 0.5 : 1 }}
+                                        >
+                                            <i className="fas fa-share-alt"></i>
+                                            Share
                                         </button>
                                     </div>
                                 </div>
@@ -643,7 +986,7 @@ const AdminDashboard = ({ onNavigate }) => {
                                             </tr>
                                         </thead>
                                         <tbody>
-                                            {issues.slice(0, 10).map((issue, index) => (
+                                            {filteredIssues.slice(0, settings.itemsPerPage).map((issue, index) => (
                                                 <tr key={index}>
                                                     <td style={{ color: '#e2e8f0', fontWeight: 500 }}>{issue.id}</td>
                                                     <td>
@@ -697,14 +1040,109 @@ const AdminDashboard = ({ onNavigate }) => {
                             <div style={{ marginBottom: '1.5rem' }}>
                                 <p style={{ color: '#94a3b8' }}>Interactive map showing all reported issues across Bhilai</p>
                             </div>
-                            <div style={{ height: '600px', background: 'rgba(30, 41, 59, 0.5)', border: '1px solid rgba(71, 85, 105, 0.3)', borderRadius: '16px', overflow: 'hidden' }}>
+                            <div style={{ height: '600px', background: 'rgba(30, 41, 59, 0.5)', border: '1px solid rgba(71, 85, 105, 0.3)', borderRadius: '16px', overflow: 'hidden', position: 'relative' }}>
                                 <div id="adminMap" style={{ width: '100%', height: '100%' }}></div>
+
+                                {/* ADMIN HIGH IMPACT ALERT */}
+                                {issues.some(i => i.priority === 'Critical') && (
+                                    <div className="absolute top-4 right-4 bg-red-600 text-white px-4 py-3 rounded-lg shadow-xl animate-pulse z-10 flex items-center gap-3 border border-red-400">
+                                        <i className="fas fa-exclamation-triangle text-2xl"></i>
+                                        <div>
+                                            <h3 className="font-bold text-sm uppercase tracking-wider">High Impact Area Detected</h3>
+                                            <p className="text-xs opacity-90">Attention Needed: Multiple reports in one sector.</p>
+                                        </div>
+                                    </div>
+                                )}
+
+                                {/* ISSUE DETAILS PANEL (Overlay) */}
+                                {selectedIssue && (
+                                    <div className="absolute top-4 left-4 bottom-4 w-80 bg-slate-900/95 backdrop-blur-md border border-slate-700 rounded-xl shadow-2xl p-4 overflow-y-auto z-20 flex flex-col animate-fade-in-right">
+
+                                        {/* Header */}
+                                        <div className="flex justify-between items-start mb-4">
+                                            <div>
+                                                <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full mb-2 inline-block ${selectedIssue.priority === 'Critical' ? 'bg-red-500/20 text-red-400' :
+                                                    selectedIssue.priority === 'High' ? 'bg-orange-500/20 text-orange-400' :
+                                                        'bg-green-500/20 text-green-400'
+                                                    }`}>
+                                                    {selectedIssue.priority} Priority
+                                                </span>
+                                                <h3 className="text-lg font-bold text-white leading-tight">{selectedIssue.type}</h3>
+                                            </div>
+                                            <button onClick={() => setSelectedIssue(null)} className="text-slate-400 hover:text-white p-1">
+                                                <i className="fas fa-times"></i>
+                                            </button>
+                                        </div>
+
+                                        {/* Content */}
+                                        <div className="space-y-4 flex-1">
+                                            {/* Status Badge */}
+                                            <div className="bg-slate-800 p-3 rounded-lg flex items-center justify-between">
+                                                <span className="text-xs text-slate-400">Current Status</span>
+                                                <span className={`badge ${selectedIssue.status.toLowerCase().replace(' ', '-')}`}>{selectedIssue.status}</span>
+                                            </div>
+
+                                            {/* Details */}
+                                            <div className="text-sm space-y-3">
+                                                <div>
+                                                    <label className="text-xs text-slate-500 uppercase font-semibold">Location</label>
+                                                    <p className="text-slate-200">{selectedIssue.address || selectedIssue.area}</p>
+                                                    <p className="text-xs text-slate-400 mt-0.5">{selectedIssue.area}, Ward {selectedIssue.ward || 'N/A'}</p>
+                                                </div>
+
+                                                <div>
+                                                    <label className="text-xs text-slate-500 uppercase font-semibold">Description</label>
+                                                    <p className="text-slate-300 italic">"{selectedIssue.description || 'No description provided.'}"</p>
+                                                </div>
+
+                                                <div className="grid grid-cols-2 gap-2">
+                                                    <div>
+                                                        <label className="text-xs text-slate-500 uppercase font-semibold">Reported</label>
+                                                        <p className="text-slate-300">{selectedIssue.date}</p>
+                                                    </div>
+                                                    <div>
+                                                        <label className="text-xs text-slate-500 uppercase font-semibold">ID</label>
+                                                        <p className="text-slate-300 mono text-xs">{selectedIssue.id.slice(0, 8)}...</p>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </div>
+
+                                        {/* Actions */}
+                                        <div className="mt-4 pt-4 border-t border-slate-700 grid grid-cols-2 gap-3">
+                                            <button
+                                                className="bg-amber-600 hover:bg-amber-500 text-white py-2 rounded-lg text-sm font-semibold transition-colors"
+                                                onClick={async () => {
+                                                    try {
+                                                        await updateDoc(doc(db, "reports", selectedIssue.id), { status: 'In Progress', updatedAt: serverTimestamp() });
+                                                        setSelectedIssue(prev => ({ ...prev, status: 'In Progress' })); // Optimistic Update
+                                                    } catch (e) { console.error(e); alert('Update failed'); }
+                                                }}
+                                            >
+                                                Processing
+                                            </button>
+                                            <button
+                                                className="bg-green-600 hover:bg-green-500 text-white py-2 rounded-lg text-sm font-semibold transition-colors shadow-lg shadow-green-900/20"
+                                                onClick={async () => {
+                                                    if (!window.confirm('Mark this issue as Resolved? It will be removed from the map.')) return;
+                                                    try {
+                                                        await updateDoc(doc(db, "reports", selectedIssue.id), { status: 'Resolved', updatedAt: serverTimestamp() });
+                                                        setSelectedIssue(null); // Close panel, marker will vanish via React Effect
+                                                    } catch (e) { console.error(e); alert('Update failed'); }
+                                                }}
+                                            >
+                                                <i className="fas fa-check mr-2"></i>
+                                                Resolve
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
                             </div>
                             <div className="stats-grid" style={{ marginTop: '1.5rem' }}>
                                 <div className="stat-card">
                                     <div className="stat-info">
                                         <h3>Issues on Map</h3>
-                                        <div className="stat-value">{issues.length}</div>
+                                        <div className="stat-value">{filteredIssues.length}</div>
                                     </div>
                                     <div className="stat-icon blue">
                                         <i className="fas fa-map-marker-alt"></i>
@@ -741,6 +1179,125 @@ const AdminDashboard = ({ onNavigate }) => {
                                 </div>
                             </div>
 
+                            {/* DETAILED ANALYTICS REPORT SECTION */}
+                            <div className="bg-slate-800/50 border border-slate-700 rounded-xl p-6 mb-6">
+                                <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-8">
+                                    <h2 className="text-xl font-bold text-white">Detailed Analytics Report</h2>
+
+                                    <div className="flex flex-wrap gap-2 relative">
+                                        <button
+                                            className="bg-slate-700 hover:bg-slate-600 text-slate-200 px-4 py-2 rounded-lg text-sm flex items-center gap-2 border border-slate-600 transition-colors"
+                                            onClick={() => setShowDatePicker(!showDatePicker)}
+                                        >
+                                            <i className="fas fa-calendar-alt"></i>
+                                            {dateRange.start && dateRange.end ? `${dateRange.start} - ${dateRange.end}` : 'Date Range'}
+                                        </button>
+
+                                        {showDatePicker && (
+                                            <div className="absolute top-12 right-0 bg-slate-800 border border-slate-700 rounded-xl shadow-2xl p-4 z-50 w-72 animate-fade-in-up">
+                                                <div className="space-y-3">
+                                                    <div>
+                                                        <label className="text-xs text-slate-400 block mb-1">Start Date</label>
+                                                        <input
+                                                            type="date"
+                                                            className="w-full bg-slate-900 border border-slate-700 rounded p-2 text-sm text-white"
+                                                            onChange={(e) => setDateRange(prev => ({ ...prev, start: e.target.value }))}
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <label className="text-xs text-slate-400 block mb-1">End Date</label>
+                                                        <input
+                                                            type="date"
+                                                            className="w-full bg-slate-900 border border-slate-700 rounded p-2 text-sm text-white"
+                                                            onChange={(e) => setDateRange(prev => ({ ...prev, end: e.target.value }))}
+                                                        />
+                                                    </div>
+                                                    <button
+                                                        className="w-full bg-cyan-600 hover:bg-cyan-500 text-white py-2 rounded text-sm font-semibold"
+                                                        onClick={() => setShowDatePicker(false)}
+                                                    >
+                                                        Apply Filter
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        <button
+                                            className="bg-slate-700 hover:bg-slate-600 text-slate-200 px-4 py-2 rounded-lg text-sm flex items-center gap-2 border border-slate-600 transition-colors"
+                                            onClick={handleExportExcel}
+                                        >
+                                            <i className="fas fa-file-excel text-green-500"></i>
+                                            Export to Excel
+                                        </button>
+                                        <button
+                                            className="bg-slate-700 hover:bg-slate-600 text-slate-200 px-4 py-2 rounded-lg text-sm flex items-center gap-2 border border-slate-600 transition-colors"
+                                            onClick={handleExportPDF}
+                                        >
+                                            <i className="fas fa-file-pdf text-red-500"></i>
+                                            Export to PDF
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {/* Placeholder / Charts Area */}
+                                {!dateRange.start || !dateRange.end ? (
+                                    <div className="flex flex-col items-center justify-center py-20 text-center animate-fade-in">
+                                        <i className="fas fa-chart-line text-6xl text-slate-700 mb-4"></i>
+                                        <p className="text-slate-400 text-sm">Select date range and export format to generate analytics report</p>
+                                    </div>
+                                ) : (
+                                    <div className="animate-fade-in">
+                                        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
+                                            <div className="bg-slate-900/50 p-4 rounded-lg border border-slate-700/50">
+                                                <div className="text-slate-400 text-sm mb-1">Period Total</div>
+                                                <div className="text-2xl font-bold text-white">{filteredReportData.length}</div>
+                                            </div>
+                                            <div className="bg-slate-900/50 p-4 rounded-lg border border-slate-700/50">
+                                                <div className="text-slate-400 text-sm mb-1">Resolved</div>
+                                                <div className="text-2xl font-bold text-green-400">{filteredReportData.filter(i => i.status === 'Resolved').length}</div>
+                                            </div>
+                                            <div className="bg-slate-900/50 p-4 rounded-lg border border-slate-700/50">
+                                                <div className="text-slate-400 text-sm mb-1">Pending</div>
+                                                <div className="text-2xl font-bold text-red-400">{filteredReportData.filter(i => i.status === 'Pending').length}</div>
+                                            </div>
+                                        </div>
+
+                                        <div className="bg-slate-900 rounded-xl overflow-hidden border border-slate-700">
+                                            <div className="overflow-x-auto">
+                                                <table className="w-full text-sm text-left text-slate-400">
+                                                    <thead className="bg-slate-800 text-slate-200 uppercase text-xs">
+                                                        <tr>
+                                                            <th className="px-6 py-3">ID</th>
+                                                            <th className="px-6 py-3">Type</th>
+                                                            <th className="px-6 py-3">Area</th>
+                                                            <th className="px-6 py-3">Date</th>
+                                                            <th className="px-6 py-3">Status</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody>
+                                                        {filteredReportData.slice(0, 10).map(item => (
+                                                            <tr key={item.id} className="border-b border-slate-800 hover:bg-slate-800/50">
+                                                                <td className="px-6 py-3 font-mono">{item.id.slice(0, 8)}</td>
+                                                                <td className="px-6 py-3">{item.type}</td>
+                                                                <td className="px-6 py-3">{item.area}</td>
+                                                                <td className="px-6 py-3">{item.date}</td>
+                                                                <td className="px-6 py-3">
+                                                                    <span className={`badge ${item.status.toLowerCase().replace(' ', '-')}`}>{item.status}</span>
+                                                                </td>
+                                                            </tr>
+                                                        ))}
+                                                    </tbody>
+                                                </table>
+                                            </div>
+                                            {filteredReportData.length > 10 && (
+                                                <div className="p-3 text-center text-xs text-slate-500 border-t border-slate-800">
+                                                    Showing top 10 of {filteredReportData.length} records. Export to see full list.
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
                         </div>
                     )}
 
@@ -864,17 +1421,7 @@ const AdminDashboard = ({ onNavigate }) => {
                                                 placeholder="e.g. Water Supply Maintenance"
                                             />
                                         </div>
-                                        <div>
-                                            <label style={{ display: 'block', color: '#94a3b8', fontSize: '0.875rem', marginBottom: '0.5rem' }}>Message</label>
-                                            <textarea
-                                                required
-                                                rows="3"
-                                                className="w-full bg-slate-700/50 border border-slate-600 rounded px-3 py-2 text-white outline-none focus:border-cyan-500"
-                                                value={newAlert.message}
-                                                onChange={e => setNewAlert({ ...newAlert, message: e.target.value })}
-                                                placeholder="Details about the announcement..."
-                                            ></textarea>
-                                        </div>
+
                                         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                                             <div>
                                                 <label style={{ display: 'block', color: '#94a3b8', fontSize: '0.875rem', marginBottom: '0.5rem' }}>Type</label>
@@ -884,8 +1431,8 @@ const AdminDashboard = ({ onNavigate }) => {
                                                     onChange={e => setNewAlert({ ...newAlert, type: e.target.value })}
                                                 >
                                                     <option value="General">General</option>
-                                                    <option value="Water">Water Supply</option>
-                                                    <option value="Power">Power Cut</option>
+                                                    <option value="Water Supply">Water Supply</option>
+                                                    <option value="Power Cut">Power Cut</option>
                                                     <option value="Emergency">Emergency</option>
                                                 </select>
                                             </div>
@@ -896,24 +1443,24 @@ const AdminDashboard = ({ onNavigate }) => {
                                                     value={newAlert.priority}
                                                     onChange={e => setNewAlert({ ...newAlert, priority: e.target.value })}
                                                 >
+                                                    <option value="Low">Low (Info)</option>
                                                     <option value="Normal">Normal</option>
-                                                    <option value="High">High</option>
-                                                    <option value="Critical">Critical</option>
+                                                    <option value="High">High (Banner)</option>
                                                 </select>
                                             </div>
                                         </div>
+
                                         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                                             <div>
-                                                <label style={{ display: 'block', color: '#94a3b8', fontSize: '0.875rem', marginBottom: '0.5rem' }}>Area</label>
+                                                <label style={{ display: 'block', color: '#94a3b8', fontSize: '0.875rem', marginBottom: '0.5rem' }}>Target Area</label>
                                                 <select
                                                     className="w-full bg-slate-700/50 border border-slate-600 rounded px-3 py-2 text-white outline-none focus:border-cyan-500"
                                                     value={newAlert.area}
-                                                    onChange={e => setNewAlert({ ...newAlert, area: e.target.value })}
+                                                    onChange={(e) => setNewAlert({ ...newAlert, area: e.target.value })}
                                                 >
-                                                    <option value="All">All Areas</option>
-                                                    <option value="Sector 6">Sector 6</option>
-                                                    <option value="Sector 10">Sector 10</option>
-                                                    <option value="Civic Centre">Civic Centre</option>
+                                                    {uniqueAreas.map(area => (
+                                                        <option key={area} value={area}>{area}</option>
+                                                    ))}
                                                 </select>
                                             </div>
                                             <div>
@@ -927,7 +1474,31 @@ const AdminDashboard = ({ onNavigate }) => {
                                                 />
                                             </div>
                                         </div>
-                                        <button type="submit" className="btn btn-primary" style={{ background: '#06b6d4', color: 'white', marginTop: '1rem', justifySelf: 'start' }}>
+
+                                        <div className="relative">
+                                            <label style={{ display: 'block', color: '#94a3b8', fontSize: '0.875rem', marginBottom: '0.5rem' }}>Message</label>
+                                            <textarea
+                                                required
+                                                rows="3"
+                                                className="w-full bg-slate-700/50 border border-slate-600 rounded px-3 py-2 text-white outline-none focus:border-cyan-500 pr-10"
+                                                placeholder="Enter announcement details..."
+                                                value={newAlert.message}
+                                                onChange={(e) => setNewAlert({ ...newAlert, message: e.target.value })}
+                                            ></textarea>
+                                            {isSupported && (
+                                                <button
+                                                    type="button"
+                                                    className={`absolute bottom-3 right-2 p-2 rounded-full transition-all ${isListening ? 'bg-red-500/20 text-red-500 animate-pulse' : 'hover:bg-slate-800 text-slate-400 hover:text-cyan-400'
+                                                        }`}
+                                                    onClick={isListening ? stopListening : startListening}
+                                                    title="Voice Input"
+                                                >
+                                                    <i className={`fas fa-microphone${isListening ? '-slash' : ''}`}></i>
+                                                </button>
+                                            )}
+                                        </div>
+
+                                        <button className="w-full bg-cyan-600 hover:bg-cyan-500 text-white py-2 rounded font-semibold transition-colors">
                                             Publish Announcement
                                         </button>
                                     </form>
@@ -966,143 +1537,254 @@ const AdminDashboard = ({ onNavigate }) => {
                                         )}
                                     </div>
                                 </div>
-                            </div>
-                        </div>
+                            </div >
+                        </div >
                     )}
 
                     {/* USERS SECTION */}
-                    {activeSection === 'users' && (
-                        <div id="users-section" className="content-section">
-                            {(() => {
-                                // Calculate Unique Users logic
-                                const uniqueUsers = [...new Set(issues.map(i => i.userEmail))].filter(Boolean);
+                    {
+                        activeSection === 'users' && (
+                            <div id="users-section" className="content-section">
+                                {(() => {
+                                    // Calculate Unique Users logic
+                                    const uniqueUsers = [...new Set(issues.map(i => i.userEmail))].filter(Boolean);
 
-                                return (
-                                    <>
-                                        <div className="stats-grid" style={{ marginBottom: '1.5rem' }}>
-                                            <div className="stat-card">
-                                                <div className="stat-info">
-                                                    <h3>Active Users</h3>
-                                                    <div className="stat-value">{uniqueUsers.length}</div>
+                                    return (
+                                        <>
+                                            <div className="stats-grid" style={{ marginBottom: '1.5rem' }}>
+                                                <div className="stat-card">
+                                                    <div className="stat-info">
+                                                        <h3>Active Users</h3>
+                                                        <div className="stat-value">{uniqueUsers.length}</div>
+                                                    </div>
+                                                    <div className="stat-icon blue">
+                                                        <i className="fas fa-users"></i>
+                                                    </div>
                                                 </div>
-                                                <div className="stat-icon blue">
-                                                    <i className="fas fa-users"></i>
-                                                </div>
-                                            </div>
-                                            <div className="stat-card">
-                                                <div className="stat-info">
-                                                    <h3>Reports Today</h3>
-                                                    <div className="stat-value">{stats.reportsToday}</div>
-                                                </div>
-                                                <div className="stat-icon green">
-                                                    <i className="fas fa-file-alt"></i>
-                                                </div>
-                                            </div>
-                                        </div>
-                                        <div className="table-card">
-                                            <div className="table-header">
-                                                <h3 className="table-title">User Activity Log</h3>
-                                                <div className="table-actions">
-                                                    <button className="btn btn-secondary">
-                                                        <i className="fas fa-search"></i>
-                                                        Search Users
-                                                    </button>
+                                                <div
+                                                    className="stat-card"
+                                                    onClick={() => setShowTodaysReports(true)}
+                                                    style={{ cursor: 'pointer', transition: 'transform 0.2s', ':hover': { transform: 'translateY(-2px)' } }}
+                                                >
+                                                    <div className="stat-info">
+                                                        <h3>Reports Today</h3>
+                                                        <div className="stat-value">{stats.reportsToday}</div>
+                                                    </div>
+                                                    <div className="stat-icon green">
+                                                        <i className="fas fa-file-alt"></i>
+                                                    </div>
                                                 </div>
                                             </div>
-                                            <div className="table-wrapper">
-                                                <table>
-                                                    <thead>
-                                                        <tr>
-                                                            <th>User Email</th>
-                                                            <th>Total Reports</th>
-                                                            <th>Last Active</th>
-                                                        </tr>
-                                                    </thead>
-                                                    <tbody>
-                                                        {uniqueUsers.map((email, idx) => {
-                                                            const userReports = issues.filter(i => i.userEmail === email);
-                                                            const lastReport = userReports.sort((a, b) => new Date(b.rawTimestamp) - new Date(a.rawTimestamp))[0];
 
-                                                            return (
-                                                                <tr key={idx}>
-                                                                    <td style={{ color: '#e2e8f0', fontWeight: 500 }}>{email}</td>
-                                                                    <td><span className="badge pending">{userReports.length} Reports</span></td>
-                                                                    <td>{lastReport ? lastReport.date : 'N/A'}</td>
+                                            {/* Toggle between User Log and Today's Reports */}
+                                            {!showTodaysReports ? (
+                                                <div className="table-card">
+                                                    <div className="table-header">
+                                                        <h3 className="table-title">User Activity Log</h3>
+                                                        <div className="table-actions">
+                                                            <button className="btn btn-secondary">
+                                                                <i className="fas fa-search"></i>
+                                                                Search Users
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                    <div className="table-wrapper">
+                                                        <table>
+                                                            <thead>
+                                                                <tr>
+                                                                    <th>User Email</th>
+                                                                    <th>Total Reports</th>
+                                                                    <th>Last Active</th>
                                                                 </tr>
-                                                            )
-                                                        })}
-                                                        {uniqueUsers.length === 0 && (
-                                                            <tr>
-                                                                <td colSpan="3" style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>No active users found.</td>
-                                                            </tr>
-                                                        )}
-                                                    </tbody>
-                                                </table>
-                                            </div>
-                                        </div>
-                                    </>
-                                )
-                            })()}
-                        </div>
-                    )}
+                                                            </thead>
+                                                            <tbody>
+                                                                {uniqueUsers.slice(0, settings.itemsPerPage).map((email, idx) => {
+                                                                    const userReports = issues.filter(i => i.userEmail === email);
+                                                                    const lastReport = userReports.sort((a, b) => new Date(b.rawTimestamp) - new Date(a.rawTimestamp))[0];
+
+                                                                    return (
+                                                                        <tr key={idx}>
+                                                                            <td style={{ color: '#e2e8f0', fontWeight: 500 }}>{email}</td>
+                                                                            <td><span className="badge pending">{userReports.length} Reports</span></td>
+                                                                            <td>{lastReport ? lastReport.date : 'N/A'}</td>
+                                                                        </tr>
+                                                                    )
+                                                                })}
+                                                                {uniqueUsers.length === 0 && (
+                                                                    <tr>
+                                                                        <td colSpan="3" style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>No active users found.</td>
+                                                                    </tr>
+                                                                )}
+                                                            </tbody>
+                                                        </table>
+                                                    </div>
+                                                </div>
+                                            ) : (
+                                                <div className="table-card">
+                                                    <div className="table-header">
+                                                        <div className="flex items-center gap-3">
+                                                            <button
+                                                                onClick={() => setShowTodaysReports(false)}
+                                                                className="text-slate-400 hover:text-white transition-colors"
+                                                            >
+                                                                <i className="fas fa-arrow-left"></i>
+                                                            </button>
+                                                            <h3 className="table-title">Today's Reports ({stats.reportsToday})</h3>
+                                                        </div>
+                                                        <div className="table-actions">
+                                                            <button className="btn btn-secondary">
+                                                                <i className="fas fa-download"></i>
+                                                                Export Today
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                    <div className="table-wrapper">
+                                                        <table>
+                                                            <thead>
+                                                                <tr>
+                                                                    <th>Issue ID</th>
+                                                                    <th>Type</th>
+                                                                    <th>Area / Sector</th>
+                                                                    <th>Status</th>
+                                                                    <th>Priority</th>
+                                                                    <th>Time</th>
+                                                                </tr>
+                                                            </thead>
+                                                            <tbody>
+                                                                {issues.filter(i => {
+                                                                    const d = i.rawTimestamp && i.rawTimestamp.toDate ? i.rawTimestamp.toDate() : new Date(i.rawTimestamp);
+                                                                    return d.toDateString() === new Date().toDateString();
+                                                                }).map((issue, index) => (
+                                                                    <tr key={index}>
+                                                                        <td style={{ color: '#e2e8f0', fontWeight: 500 }}>{issue.id}</td>
+                                                                        <td>
+                                                                            <div className="issue-type">
+                                                                                <i className={`fas ${issue.type === 'Power Cut' ? 'fa-bolt' : issue.type === 'Drain Overflow' ? 'fa-water' : 'fa-faucet'}`}
+                                                                                    style={{ color: issue.type === 'Power Cut' ? '#f59e0b' : issue.type === 'Drain Overflow' ? '#14b8a6' : '#06b6d4' }}></i>
+                                                                                {issue.type}
+                                                                            </div>
+                                                                        </td>
+                                                                        <td>{issue.area}</td>
+                                                                        <td><span className={`badge ${issue.status.toLowerCase().replace(' ', '-')}`}>{issue.status}</span></td>
+                                                                        <td>
+                                                                            <span className={`priority-badge ${issue.priority.toLowerCase()}`}>
+                                                                                <i className="fas fa-exclamation-triangle"></i>
+                                                                                {issue.priority}
+                                                                            </span>
+                                                                        </td>
+                                                                        <td>{new Date(issue.rawTimestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</td>
+                                                                    </tr>
+                                                                ))}
+                                                                {issues.filter(i => {
+                                                                    const d = i.rawTimestamp && i.rawTimestamp.toDate ? i.rawTimestamp.toDate() : new Date(i.rawTimestamp);
+                                                                    return d.toDateString() === new Date().toDateString();
+                                                                }).length === 0 && (
+                                                                        <tr>
+                                                                            <td colSpan="6" style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>No reports received today.</td>
+                                                                        </tr>
+                                                                    )}
+                                                            </tbody>
+                                                        </table>
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </>
+                                    )
+                                })()}
+                            </div>
+                        )
+                    }
 
                     {/* SETTINGS SECTION */}
-                    {activeSection === 'settings' && (
-                        <div id="settings-section" className="content-section">
-                            <div className="chart-card" style={{ maxWidth: '800px', margin: '0 auto' }}>
-                                <div className="chart-header">Admin Settings</div>
-                                <div style={{ padding: '1.5rem' }}>
-                                    <div style={{ marginBottom: '2rem' }}>
-                                        <h4 style={{ color: '#e2e8f0', marginBottom: '1rem' }}>Notification Preferences</h4>
-                                        <label style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '0.75rem', color: '#94a3b8' }}>
-                                            <input type="checkbox" defaultChecked />
-                                            Email alerts for new issues
-                                        </label>
-                                        <label style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '0.75rem', color: '#94a3b8' }}>
-                                            <input type="checkbox" defaultChecked />
-                                            Alert on repeated issues
-                                        </label>
-                                        <label style={{ display: 'flex', alignItems: 'center', gap: '1rem', color: '#94a3b8' }}>
-                                            <input type="checkbox" />
-                                            Daily summary reports
-                                        </label>
-                                    </div>
-                                    <div style={{ marginBottom: '2rem' }}>
-                                        <h4 style={{ color: '#e2e8f0', marginBottom: '1rem' }}>Display Settings</h4>
-                                        <label style={{ display: 'block', color: '#94a3b8', marginBottom: '0.5rem' }}>Items per page</label>
-                                        <select style={{ width: '100%', padding: '0.5rem', background: 'rgba(51, 65, 85, 0.5)', border: '1px solid rgba(71, 85, 105, 0.5)', color: '#e2e8f0', borderRadius: '8px', marginBottom: '1rem', outline: 'none' }}>
-                                            <option>10</option>
-                                            <option defaultValue>25</option>
-                                            <option>50</option>
-                                            <option>100</option>
-                                        </select>
-                                    </div>
-                                    <div style={{ marginBottom: '2rem' }}>
-                                        <h4 style={{ color: '#e2e8f0', marginBottom: '1rem' }}>Data Management</h4>
-                                        <div style={{ display: 'flex', gap: '0.75rem' }}>
-                                            <button className="btn btn-secondary">
-                                                <i className="fas fa-download"></i>
-                                                Export All Data
-                                            </button>
-                                            <button className="btn btn-secondary" style={{ background: 'rgba(239, 68, 68, 0.2)', borderColor: '#ef4444', color: '#ef4444' }}>
-                                                <i className="fas fa-trash"></i>
-                                                Clear Old Records
-                                            </button>
+                    {
+                        activeSection === 'settings' && (
+                            <div id="settings-section" className="content-section">
+                                <div className="chart-card" style={{ maxWidth: '800px', margin: '0 auto' }}>
+                                    <div className="chart-header">Admin Settings</div>
+                                    <div style={{ padding: '1.5rem' }}>
+                                        <div style={{ marginBottom: '2rem' }}>
+                                            <h4 style={{ color: '#e2e8f0', marginBottom: '1rem' }}>Notification Preferences</h4>
+                                            <label style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '0.75rem', color: '#94a3b8' }}>
+                                                <input type="checkbox" defaultChecked />
+                                                Email alerts for new issues
+                                            </label>
+                                            <label style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '0.75rem', color: '#94a3b8' }}>
+                                                <input type="checkbox" defaultChecked />
+                                                Alert on repeated issues
+                                            </label>
+                                            <label style={{ display: 'flex', alignItems: 'center', gap: '1rem', color: '#94a3b8' }}>
+                                                <input type="checkbox" />
+                                                Daily summary reports
+                                            </label>
                                         </div>
+                                        <div style={{ marginBottom: '2rem' }}>
+                                            <h4 style={{ color: '#e2e8f0', marginBottom: '1rem' }}>Display Settings</h4>
+                                            <label style={{ display: 'block', color: '#94a3b8', marginBottom: '0.5rem' }}>Items per page</label>
+                                            <select
+                                                value={localSettings.itemsPerPage}
+                                                onChange={(e) => setLocalSettings(prev => ({ ...prev, itemsPerPage: Number(e.target.value) }))}
+                                                style={{ width: '100%', padding: '0.5rem', background: 'rgba(51, 65, 85, 0.5)', border: '1px solid rgba(71, 85, 105, 0.5)', color: '#e2e8f0', borderRadius: '8px', marginBottom: '1rem', outline: 'none' }}
+                                            >
+                                                <option value={5}>5</option>
+                                                <option value={10}>10</option>
+                                                <option value={20}>20</option>
+                                                <option value={50}>50</option>
+                                                <option value={100}>100</option>
+                                            </select>
+                                        </div>
+                                        <div style={{ marginBottom: '2rem' }}>
+                                            <h4 style={{ color: '#e2e8f0', marginBottom: '1rem' }}>Data Management</h4>
+                                            <div style={{ display: 'flex', gap: '0.75rem' }}>
+                                                <button className="btn btn-secondary">
+                                                    <i className="fas fa-download"></i>
+                                                    Export All Data
+                                                </button>
+                                                <button className="btn btn-secondary" style={{ background: 'rgba(239, 68, 68, 0.2)', borderColor: '#ef4444', color: '#ef4444' }}>
+                                                    <i className="fas fa-trash"></i>
+                                                    Clear Old Records
+                                                </button>
+                                            </div>
+                                        </div>
+                                        <button
+                                            className="btn btn-secondary"
+                                            style={{ background: 'rgba(6, 182, 212, 0.2)', color: '#06b6d4', borderColor: '#06b6d4' }}
+                                            onClick={async () => {
+                                                const success = await saveSettings(localSettings);
+                                                if (success) alert('Display settings updated successfully');
+                                                else alert('Failed to save settings');
+                                            }}
+                                        >
+                                            <i className="fas fa-save"></i>
+                                            Save Settings
+                                        </button>
                                     </div>
-                                    <button className="btn btn-secondary" style={{ background: 'rgba(6, 182, 212, 0.2)', color: '#06b6d4', borderColor: '#06b6d4' }}>
-                                        <i className="fas fa-save"></i>
-                                        Save Settings
-                                    </button>
                                 </div>
                             </div>
-                        </div>
-                    )}
+                        )
+                    }
+                </div >
+            </main >
 
-                </div>
-            </main>
-        </div>
+            <FilterModal
+                isOpen={isFilterModalOpen}
+                onClose={() => setIsFilterModalOpen(false)}
+                currentFilters={filterState}
+                onApply={setFilterState}
+                uniqueAreas={uniqueAreas}
+            />
+            <ShareModal
+                isOpen={isShareModalOpen}
+                onClose={() => setIsShareModalOpen(false)}
+                onShare={handleShareReport}
+                stats={{
+                    total: filteredIssues.length,
+                    pending: filteredIssues.filter(i => i.status === 'Pending').length,
+                    resolved: filteredIssues.filter(i => i.status === 'Resolved').length
+                }}
+            />
+        </div >
     );
 };
 
 export default AdminDashboard;
+

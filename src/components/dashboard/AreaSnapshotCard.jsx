@@ -1,6 +1,6 @@
 import React from 'react';
 
-const AreaSnapshotCard = ({ area, issueCount, highSeverityCount, healthScore, expanded, onToggle, isLiveLocation }) => {
+const AreaSnapshotCard = ({ area, subtext, issueCount, highSeverityCount, healthScore, prevHealthScore, expanded, onToggle, isLiveLocation }) => {
     const getHealthColor = (score) => {
         if (score >= 80) return 'text-green-400';
         if (score >= 50) return 'text-yellow-400';
@@ -27,9 +27,12 @@ const AreaSnapshotCard = ({ area, issueCount, highSeverityCount, healthScore, ex
                             <i className="fas fa-map-marker-alt text-cyan-400"></i>
                             {area || "Detecting..."}
                         </h2>
+                        {subtext && (
+                            <p className="text-xs text-gray-400 ml-6 mb-1">{subtext}</p>
+                        )}
                         {isLiveLocation && (
                             <p className="text-[10px] text-green-400 mt-1 flex items-center gap-1 animate-pulse">
-                                <i className="fas fa-satellite-dish text-[8px]"></i> Live Location Detected
+                                <i className="fas fa-satellite-dish text-[8px]"></i> 🟢 Live data synced
                             </p>
                         )}
                     </div>
@@ -51,14 +54,18 @@ const AreaSnapshotCard = ({ area, issueCount, highSeverityCount, healthScore, ex
                             <span className={`text-xl font-bold ${getHealthColor(healthScore)}`}>{healthScore}</span>
                             <span className="text-xs text-gray-500">/100</span>
                             <div className="flex items-center justify-end gap-1 mt-1">
-                                {healthScore < 70 ? (
-                                    <span className="text-[10px] text-red-400 flex items-center gap-0.5">
-                                        <i className="fas fa-arrow-down"></i> Down from 72
-                                    </span>
+                                {prevHealthScore !== undefined && prevHealthScore !== healthScore ? (
+                                    healthScore < prevHealthScore ? (
+                                        <span className="text-[10px] text-red-400 flex items-center gap-0.5">
+                                            <i className="fas fa-arrow-down"></i> Down from {prevHealthScore}
+                                        </span>
+                                    ) : (
+                                        <span className="text-[10px] text-green-400 flex items-center gap-0.5">
+                                            <i className="fas fa-arrow-up"></i> Up from {prevHealthScore}
+                                        </span>
+                                    )
                                 ) : (
-                                    <span className="text-[10px] text-green-400 flex items-center gap-0.5">
-                                        <i className="fas fa-arrow-up"></i> Up from 58
-                                    </span>
+                                    <span className="text-[10px] text-gray-500">Stable</span>
                                 )}
                             </div>
                         </div>

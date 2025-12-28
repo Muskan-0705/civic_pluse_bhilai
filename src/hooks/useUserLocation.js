@@ -2,15 +2,15 @@ import { useState, useEffect } from 'react';
 
 export const useUserLocation = () => {
     const [location, setLocation] = useState(null);
-    const [areaName, setAreaName] = useState(null);
+    const [areaData, setAreaData] = useState({ name: null, ward: null });
     const [error, setError] = useState(null);
     const [loading, setLoading] = useState(true);
 
     const MOCK_AREAS = [
-        { lat: 21.1938, lng: 81.3509, name: "Sector 6, Bhilai" },
-        { lat: 21.2000, lng: 81.3400, name: "Nehru Nagar, Bhilai" },
-        { lat: 21.1800, lng: 81.3600, name: "Sector 10, Bhilai" },
-        { lat: 21.2100, lng: 81.3300, name: "Smriti Nagar, Bhilai" }
+        { lat: 21.1938, lng: 81.3509, name: "Sector 6", ward: "Ward 14, Bhilai East" },
+        { lat: 21.2000, lng: 81.3400, name: "Nehru Nagar", ward: "Ward 22, Bhilai West" },
+        { lat: 21.1800, lng: 81.3600, name: "Sector 10", ward: "Ward 09, Bhilai Central" },
+        { lat: 21.2100, lng: 81.3300, name: "Smriti Nagar", ward: "Ward 31, Bhilai North" }
     ];
 
     const getClosestMockArea = (lat, lng) => {
@@ -25,7 +25,7 @@ export const useUserLocation = () => {
                 closest = area;
             }
         });
-        return closest.name;
+        return { name: closest.name, ward: closest.ward };
     };
 
     useEffect(() => {
@@ -45,24 +45,53 @@ export const useUserLocation = () => {
                 geocoder.geocode({ location: { lat: latitude, lng: longitude } })
                     .then((response) => {
                         if (response.results[0]) {
-                            // Try to find a locality or sublocality
-                            const address = response.results[0].formatted_address;
-                            // Simplify address for dashboard (take first 2 parts)
-                            const parts = address.split(',');
-                            setAreaName(parts.slice(0, 2).join(', '));
+                            const addressComponents = response.results[0].address_components;
+                            let areaName = "Unknown Area";
+                            let subLocality = "";
+                            let locality = "Bhilai";
+
+                            // Try to extract relevant parts
+                            addressComponents.forEach(comp => {
+                                if (comp.types.includes("sublocality") || comp.types.includes("sublocality_level_1")) {
+                                    areaName = comp.long_name;
+                                }
+                                if (comp.types.includes("neighborhood")) {
+                                    subLocality = comp.long_name;
+                                }
+                                if (comp.types.includes("locality")) {
+                                    locality = comp.long_name;
+                                }
+                            });
+
+                            // If areaName is still generic, try formatted address logic or fallback
+                            if (areaName === "Unknown Area") {
+                                // Fallback to first part of formatted address if specific types not found
+                                const parts = response.results[0].formatted_address.split(',');
+                                areaName = parts[0];
+                            }
+
+                            // Mock Ward info if real API doesn't allow granular "Ward" data easily
+                            // (Google Maps usually doesn't show "Ward 14")
+                            // So we append a plausible mock Ward based on sublocality hash or random for demo
+                            const wardNum = (areaName.length % 50) + 1; 
+
+                            setAreaData({
+                                name: areaName,
+                                ward: subLocality ? `Ward ${wardNum}, ${subLocality}` : `Ward ${wardNum}, ${locality}`
+                            });
                         } else {
-                            setAreaName(getClosestMockArea(latitude, longitude));
+                            setAreaData(getClosestMockArea(latitude, longitude));
                         }
                         setLoading(false);
                     })
                     .catch((e) => {
                         console.warn("Geocoder failed", e);
-                        setAreaName(getClosestMockArea(latitude, longitude));
+                        setAreaData(getClosestMockArea(latitude, longitude));
                         setLoading(false);
                     });
             } else {
                 // Fallback if Google Maps API not loaded yet
-                setAreaName(getClosestMockArea(latitude, longitude));
+                setAreaData(getClosestMockArea(latitude, longitude));
                 setLoading(false);
             }
         };
@@ -70,7 +99,7 @@ export const useUserLocation = () => {
         const errorCallback = (err) => {
             console.warn("Location access denied or failed", err);
             setError("Location access denied");
-            setAreaName("Sector 6, Bhilai"); // Default fallback
+            setAreaData({ name: "Sector 6", ward: "Ward 14, Bhilai East" }); // Default fallback
             setLoading(false);
         };
 
@@ -78,5 +107,6 @@ export const useUserLocation = () => {
 
     }, []);
 
-    return { location, areaName, error, loading };
+    // Return areaData instead of just areaName
+    return { location, areaData, error, loading };
 };
