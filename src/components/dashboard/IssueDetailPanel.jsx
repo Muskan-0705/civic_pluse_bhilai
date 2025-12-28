@@ -3,7 +3,7 @@ import { analyzeComplaint } from '../../services/gemini';
 
 const IssueDetailPanel = ({ issue, onClose }) => {
     const [confirmed, setConfirmed] = useState(false);
-    const [confirmCount, setConfirmCount] = useState(issue?.confirmCount || Math.floor(Math.random() * 20) + 1);
+    const [confirmCount, setConfirmCount] = useState(issue?.confirmCount || 0);
 
     // AI State
     const [aiData, setAiData] = useState(null);
@@ -30,12 +30,11 @@ const IssueDetailPanel = ({ issue, onClose }) => {
     };
 
     // Determine severity styling
-    // Determine severity styling
-    let severityColor = 'text-orange-500 bg-orange-500/10 border-orange-500/20';
-    let severityLabel = 'Medium';
-    let severityScoreDisplay = '45';
+    let severityColor = 'text-gray-500 bg-gray-500/10 border-gray-500/20';
+    let severityLabel = 'Pending';
+    let severityScoreDisplay = '-';
 
-    // Use AI data if available, else static
+    // Use AI data if available
     if (aiData?.severity_score) {
         severityScoreDisplay = aiData.severity_score;
         if (aiData.severity_score > 75) {
@@ -44,15 +43,10 @@ const IssueDetailPanel = ({ issue, onClose }) => {
         } else if (aiData.severity_score < 30) {
             severityColor = 'text-green-500 bg-green-500/10 border-green-500/20';
             severityLabel = 'Low';
+        } else {
+            severityColor = 'text-orange-500 bg-orange-500/10 border-orange-500/20';
+            severityLabel = 'Medium';
         }
-    } else if (issue.priority === 'High' || issue.type === 'Drain Overflow') {
-        severityColor = 'text-red-500 bg-red-500/10 border-red-500/20';
-        severityLabel = 'High';
-        severityScoreDisplay = '82';
-    } else if (issue.priority === 'Low') {
-        severityColor = 'text-green-500 bg-green-500/10 border-green-500/20';
-        severityLabel = 'Low';
-        severityScoreDisplay = '15';
     }
 
     return (
@@ -96,7 +90,7 @@ const IssueDetailPanel = ({ issue, onClose }) => {
                             <h3 className="text-sm font-bold text-indigo-300 uppercase tracking-wide">AI Insight</h3>
                         </div>
                         <span className="text-[10px] bg-indigo-500/20 text-indigo-300 px-2 py-0.5 rounded border border-indigo-500/20">
-                            Confidence: {loading ? '...' : (aiData?.confidence_score || '92')}%
+                            Confidence: {loading ? '...' : (aiData?.confidence_score || '-')}%
                         </span>
                     </div>
 

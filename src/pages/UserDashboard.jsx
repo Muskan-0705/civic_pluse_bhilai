@@ -6,20 +6,17 @@ import { LogOut } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { db } from '../firebase';
 import { collection, addDoc, query, where, onSnapshot, serverTimestamp } from 'firebase/firestore';
-import AreaSnapshotCard from '../components/dashboard/AreaSnapshotCard';
+import { useUserLocation } from '../hooks/useUserLocation';
 import MapLegend from '../components/dashboard/MapLegend';
 import IssueDetailPanel from '../components/dashboard/IssueDetailPanel';
 import MyIssuesModal from '../components/dashboard/MyIssuesModal';
-import EmergencyOverlay from '../components/dashboard/EmergencyOverlay';
-import { useUserLocation } from '../hooks/useUserLocation';
+
 
 const UserDashboard = ({ onNavigate }) => {
     // State
     const [mapLoaded, setMapLoaded] = useState(false);
     const [showReportModal, setShowReportModal] = useState(false);
     const [showDashboardPanel, setShowDashboardPanel] = useState(false);
-    const [showAlertBanner, setShowAlertBanner] = useState(false);
-    const [alertData, setAlertData] = useState({ title: '', message: '' });
     const [aiBadgeVisible, setAiBadgeVisible] = useState(false);
     const [stats, setStats] = useState({ totalContextReports: 0, topIssue: '-', hotspotArea: '-' });
     const [complaints, setComplaints] = useState([]);
@@ -29,27 +26,23 @@ const UserDashboard = ({ onNavigate }) => {
         description: ''
     });
 
+    // Alert System
+    const [activeAlerts, setActiveAlerts] = useState([]);
+    const [criticalPopup, setCriticalPopup] = useState(null);
+
     // New State for Dashboard Upgrade
     const [selectedIssue, setSelectedIssue] = useState(null);
-    const [emergencyMode, setEmergencyMode] = useState(false);
     const [showMyIssues, setShowMyIssues] = useState(false);
-    const [snapshotExpanded, setSnapshotExpanded] = useState(true);
     const [currentAreaName, setCurrentAreaName] = useState('Sector 6, Bhilai');
-    const [areaHealth, setAreaHealth] = useState(65);
     const [showOnboardingHint, setShowOnboardingHint] = useState(true);
 
     // Location Hook
     const { location: userCoords, areaName: detectedArea, loading: locationLoading } = useUserLocation();
 
-    // Effect to update area and health based on detection
+    // Effect to update area based on detection
     useEffect(() => {
         if (detectedArea) {
             setCurrentAreaName(detectedArea);
-
-            // Mock dynamic health score based on area name hash
-            const hash = detectedArea.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
-            const mockScore = 50 + (hash % 40); // Randomish score between 50-90
-            setAreaHealth(mockScore);
         }
     }, [detectedArea]);
 
@@ -81,9 +74,13 @@ const UserDashboard = ({ onNavigate }) => {
     const mapInstance = useRef(null);
     const chartInstance = useRef(null);
     const activityFeedRef = useRef(null);
+    const markersRef = useRef([]); // Track markers to clear them on updates
 
     // Initial Data & Map Load
     useEffect(() => {
+        let unsubscribeReports = null;
+        let alertsUnsubscribe = null;
+
         // Load Scripts for Google Maps if not present
         if (!window.google) {
             const script = document.createElement('script');
@@ -103,21 +100,41 @@ const UserDashboard = ({ onNavigate }) => {
         // Load Firestore Data (Real-time listener)
         if (currentUser) {
             const q = query(collection(db, "reports"), where("userId", "==", currentUser.uid));
-            const unsubscribe = onSnapshot(q, (snapshot) => {
-                const loadedComplaints = snapshot.docs.map(doc => ({
-                    id: doc.id,
-                    ...doc.data()
-                }));
+            unsubscribeReports = onSnapshot(q, (snapshot) => {
+                const loadedComplaints = snapshot.docs
+                    .map(doc => ({ id: doc.id, ...doc.data() }))
+                    .filter(c => c.status !== 'Resolved'); // FILTER OUT RESOLVED REPORTS GLOBALLY
+
                 setComplaints(loadedComplaints);
                 setStats(prev => ({ ...prev, totalContextReports: loadedComplaints.length }));
             }, (error) => {
                 console.error("Error fetching reports:", error);
             });
 
-            return () => unsubscribe();
         }
 
+        // Active Alerts Listener
+        const alertsQuery = query(collection(db, "alerts"), where("isActive", "==", true));
+        alertsUnsubscribe = onSnapshot(alertsQuery, (snapshot) => {
+            const now = new Date();
+            const validAlerts = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }))
+                .filter(a => new Date(a.endTime) > now); // Filter expired locally or use cloud function cleanup
+
+            setActiveAlerts(validAlerts);
+
+            // Find critical alert they haven't seen this session? (Simplified: just show latest critical)
+            const critical = validAlerts.find(a => a.priority === 'Critical');
+            if (critical) {
+                // Ideally check local storage if already dismissed
+                if (!sessionStorage.getItem(`alert_seen_${critical.id}`)) {
+                    setCriticalPopup(critical);
+                }
+            }
+        });
+
         return () => {
+            if (unsubscribeReports) unsubscribeReports(); // unsubscribe reports if exists
+            if (alertsUnsubscribe) alertsUnsubscribe(); // unsubscribe alerts
             if (chartInstance.current) {
                 chartInstance.current.destroy();
             }
@@ -125,43 +142,30 @@ const UserDashboard = ({ onNavigate }) => {
     }, [currentUser]);
 
     // Update markers when map is loaded and complaints change
-    // Update markers when map is loaded and complaints change
     useEffect(() => {
-        if (mapLoaded && mapInstance.current && complaints.length > 0) {
-            // Re-add markers (simplified)
-            complaints.forEach(c => addMarker(c));
+        if (mapLoaded && mapInstance.current) {
+            // Clear existing markers
+            if (markersRef.current.length > 0) {
+                markersRef.current.forEach(marker => marker.setMap(null));
+                markersRef.current = [];
+            }
 
-            // Check for Chronic Zones (Mock Logic)
-            // If more than 3 issues are within small area, draw a red circle
-            // For demo: just draw one around the first cluster or mocked location
-            new window.google.maps.Circle({
-                strokeColor: "#FF0000",
-                strokeOpacity: 0.8,
-                strokeWeight: 2,
-                fillColor: "#FF0000",
-                fillOpacity: 0.35,
-                map: mapInstance.current,
-                center: { lat: 21.1938, lng: 81.3509 }, // Center of Bhilai
-                radius: 500,
-            });
+            // complaints are already filtered above, so we use them directly
+            if (complaints.length > 0) {
+                // Re-add markers
+                complaints.forEach(c => {
+                    const marker = addMarker(c);
+                    if (marker) markersRef.current.push(marker);
+                });
+
+                // Markers updated
+            }
         }
         updateChart(complaints);
     }, [mapLoaded, complaints]);
 
-    // Random Risk Alert (Demo - System Driven)
-    useEffect(() => {
-        const timer = setTimeout(() => {
-            // Trigger System Alert
-            setAlertData({
-                title: "⚠️ Weather Alert",
-                message: "Heavy rainfall predicted in next 4 hours. Drainage overflow risk High."
-            });
-            setShowAlertBanner(true);
-            setEmergencyMode(true); // Automatically enable emergency mode based on system alert
-        }, 15000); // Show after 15s
+    // Random Risk Alert (Demo - System Driven) - REMOVED
 
-        return () => clearTimeout(timer);
-    }, []);
 
     const initMap = () => {
         if (!window.google) return;
@@ -217,6 +221,8 @@ const UserDashboard = ({ onNavigate }) => {
             });
             mapInstance.current.panTo(marker.getPosition());
         });
+
+        return marker;
     };
 
     const detectLocation = () => {
@@ -307,50 +313,86 @@ const UserDashboard = ({ onNavigate }) => {
     };
 
     const checkForRepeatedIssues = (newC, allC) => {
-        let count = allC.filter(c => c.type === newC.type && c.area === newC.area).length;
-        if (count >= 3) {
-            setAlertData({
-                title: `High Alert: ${newC.type}`,
-                message: `Repeated issue detected in ${newC.area} (${count} reports recently).`
-            });
-            setShowAlertBanner(true);
-            setEmergencyMode(true); // Auto-trigger emergency on high frequency
-            setTimeout(() => {
-                setShowAlertBanner(false);
-                // Optional: keep emergency mode on or turn off after delay. 
-                // For demo, we keep it on to emphasize the risk until resolved.
-            }, 8000);
-        }
+        // Alert logic removed
     };
 
     const updateChart = (data) => {
         const ctx = document.getElementById('complaintsChart');
         if (!ctx) return;
 
-        // Data processing
-        const typeCounts = { 'Water Supply': 0, 'Power Cut': 0, 'Drain Overflow': 0 };
+        // Data processing for Top Issue and Hotspot
+        const typeCounts = {};
+        const areaCounts = {};
+
         data.forEach(c => {
-            if (typeCounts[c.type] !== undefined) typeCounts[c.type]++;
+            const type = c.type || 'Other';
+            typeCounts[type] = (typeCounts[type] || 0) + 1;
+
+            if (c.area) {
+                const area = c.area.trim();
+                areaCounts[area] = (areaCounts[area] || 0) + 1;
+            }
         });
 
-        // Update stats top issue
-        const maxVal = Math.max(...Object.values(typeCounts));
-        const topIssue = Object.keys(typeCounts).find(key => typeCounts[key] === maxVal) || '-';
-        setStats(prev => ({ ...prev, totalContextReports: data.length, topIssue: topIssue !== '-' ? topIssue : '-' }));
+        // Calculate Top Issue
+        let topIssue = '-';
+        if (Object.keys(typeCounts).length > 0) {
+            const maxTypeVal = Math.max(...Object.values(typeCounts));
+            topIssue = Object.keys(typeCounts).find(key => typeCounts[key] === maxTypeVal);
+        }
+
+        // Calculate Hotspot
+        let hotspotArea = '-';
+        if (Object.keys(areaCounts).length > 0) {
+            const maxAreaVal = Math.max(...Object.values(areaCounts));
+            hotspotArea = Object.keys(areaCounts).find(key => areaCounts[key] === maxAreaVal);
+        }
+
+        setStats(prev => ({
+            ...prev,
+            totalContextReports: data.length,
+            topIssue: topIssue,
+            hotspotArea: hotspotArea
+        }));
+
+        // Dynamic Bar Chart Data
+        const chartLabels = Object.keys(typeCounts);
+        const chartData = Object.values(typeCounts);
+
+        // Custom colors for specific known types, fallback for others
+        const getBarColor = (type) => {
+            if (type.includes('Water')) return 'rgba(255, 99, 132, 0.7)'; // Red-ish
+            if (type.includes('Power')) return 'rgba(54, 162, 235, 0.7)'; // Blue
+            if (type.includes('Drain')) return 'rgba(75, 192, 192, 0.7)'; // Teal
+            return 'rgba(153, 102, 255, 0.7)'; // Purple default
+        };
+
+        const barColors = chartLabels.map(label => getBarColor(label));
+        const borderColors = barColors.map(c => c.replace('0.7', '1'));
 
         if (chartInstance.current) {
-            chartInstance.current.data.datasets[0].data = [typeCounts['Water Supply'], typeCounts['Power Cut'], typeCounts['Drain Overflow']];
+            chartInstance.current.config.type = 'bar'; // Ensure type is bar
+            chartInstance.current.data = {
+                labels: chartLabels,
+                datasets: [{
+                    label: '# of Reports',
+                    data: chartData,
+                    backgroundColor: barColors,
+                    borderColor: borderColors,
+                    borderWidth: 1
+                }]
+            };
             chartInstance.current.update();
         } else {
             chartInstance.current = new Chart(ctx, {
                 type: 'bar',
                 data: {
-                    labels: ['Water Supply', 'Power Cut', 'Drain Overflow'],
+                    labels: chartLabels,
                     datasets: [{
                         label: '# of Reports',
-                        data: [typeCounts['Water Supply'], typeCounts['Power Cut'], typeCounts['Drain Overflow']],
-                        backgroundColor: ['rgba(255, 99, 132, 0.7)', 'rgba(54, 162, 235, 0.7)', 'rgba(75, 192, 192, 0.7)'],
-                        borderColor: ['rgba(255, 99, 132, 1)', 'rgba(54, 162, 235, 1)', 'rgba(75, 192, 192, 1)'],
+                        data: chartData,
+                        backgroundColor: barColors,
+                        borderColor: borderColors,
                         borderWidth: 1
                     }]
                 },
@@ -358,72 +400,72 @@ const UserDashboard = ({ onNavigate }) => {
                     responsive: true,
                     maintainAspectRatio: false,
                     scales: {
-                        y: { beginAtZero: true, grid: { color: 'rgba(255,255,255,0.1)' }, ticks: { color: 'white' } },
-                        x: { grid: { display: false }, ticks: { color: 'white' } }
+                        y: {
+                            beginAtZero: true,
+                            grid: { color: 'rgba(255,255,255,0.1)' },
+                            ticks: { color: 'white', stepSize: 1 }
+                        },
+                        x: {
+                            grid: { display: false },
+                            ticks: { color: 'white' }
+                        }
                     },
-                    plugins: { legend: { labels: { color: 'white' } } }
+                    plugins: {
+                        legend: { display: false }, // Hide legend for clean bar look like screenshot
+                        tooltip: {
+                            callbacks: {
+                                label: (context) => ` ${context.parsed.y} Reports`
+                            }
+                        }
+                    }
                 }
             });
         }
+
     };
 
-    const loadDemoData = async () => {
-        if (!currentUser) {
-            alert("Please login to load demo data.");
-            return;
-        }
 
-        const demoComplaints = [
-            { type: "Water Supply", area: "Supela", description: "No water since 2 days", offset: { lat: 0.001, lng: 0.001 } },
-            { type: "Water Supply", area: "Supela", description: "Dirty water coming", offset: { lat: 0.0012, lng: 0.0008 } },
-            { type: "Water Supply", area: "Supela", description: "Low pressure", offset: { lat: 0.0008, lng: 0.0012 } },
-            { type: "Power Cut", area: "Nehru Nagar", description: "Transformer sparked", offset: { lat: -0.002, lng: -0.002 } },
-            { type: "Drain Overflow", area: "Sector 6", description: "Smelling bad", offset: { lat: 0.003, lng: -0.001 } }
-        ];
 
-        const baseLat = 21.1938;
-        const baseLng = 81.3509;
-
-        try {
-            const batchPromises = demoComplaints.map(c => {
-                const complaint = {
-                    userId: currentUser.uid,
-                    userEmail: currentUser.email,
-                    type: c.type,
-                    area: c.area,
-                    description: c.description,
-                    lat: baseLat + c.offset.lat,
-                    lng: baseLng + c.offset.lng,
-                    timestamp: new Date().toISOString(),
-                    status: 'Pending',
-                    priority: 'Medium'
-                };
-                return addDoc(collection(db, "reports"), complaint);
-            });
-
-            await Promise.all(batchPromises);
-            alert("Demo data loaded to Firestore!");
-        } catch (error) {
-            console.error("Error loading demo data", error);
-            alert("Failed to load demo data.");
+    const dismissCritical = () => {
+        if (criticalPopup) {
+            sessionStorage.setItem(`alert_seen_${criticalPopup.id}`, 'true');
+            setCriticalPopup(null);
         }
     };
 
     return (
         <div className="user-dashboard-container">
-            {/* Emergency Mode Overlay */}
-            <EmergencyOverlay active={emergencyMode} />
+            {/* ALERT BANNER */}
+            {activeAlerts.length > 0 && (
+                <div className="alert-ticker">
+                    {activeAlerts.map(alert => (
+                        <div key={alert.id} className={`alert-item priority-${alert.priority.toLowerCase()}`}>
+                            <i className={`fas ${alert.type === 'Water' ? 'fa-faucet' : alert.type === 'Power' ? 'fa-bolt' : 'fa-bullhorn'}`}></i>
+                            <span><strong>{alert.title}:</strong> {alert.message} ({alert.area})</span>
+                        </div>
+                    ))}
+                </div>
+            )}
 
-            {/* Area Snapshot Card */}
-            <AreaSnapshotCard
-                area={currentAreaName}
-                issueCount={complaints.filter(c => c.status !== 'Resolved').length}
-                highSeverityCount={complaints.filter(c => c.type === 'Drain Overflow' || c.priority === 'High').length}
-                healthScore={areaHealth}
-                expanded={snapshotExpanded}
-                onToggle={() => setSnapshotExpanded(!snapshotExpanded)}
-                isLiveLocation={!!userCoords}
-            />
+            {/* CRITICAL POPUP */}
+            {criticalPopup && (
+                <div className="critical-alert-overlay">
+                    <div className="critical-alert-box">
+                        <div className="alert-icon-large">
+                            <i className="fas fa-exclamation-triangle"></i>
+                        </div>
+                        <h2>CRITICAL ALERT</h2>
+                        <h3>{criticalPopup.title}</h3>
+                        <p>{criticalPopup.message}</p>
+                        <div className="alert-meta">
+                            <span><i className="fas fa-map-marker-alt"></i> {criticalPopup.area}</span>
+                        </div>
+                        <button onClick={dismissCritical}>I Understand</button>
+                    </div>
+                </div>
+            )}
+
+            {/* UI Overlay */}
 
             {/* Map Legend */}
             <MapLegend />
@@ -442,17 +484,7 @@ const UserDashboard = ({ onNavigate }) => {
                 />
             )}
 
-            {/* Alert Banner */}
-            {showAlertBanner && (
-                <div id="alert-banner" className="alert-banner" style={{ zIndex: 60 }}>
-                    <i className="fas fa-exclamation-triangle"></i>
-                    <div className="alert-content">
-                        <h4 id="alert-title">{alertData.title}</h4>
-                        <span id="alert-message">{alertData.message}</span>
-                    </div>
-                    <button id="close-alert" onClick={() => setShowAlertBanner(false)}><i className="fas fa-times"></i></button>
-                </div>
-            )}
+
 
             {/* Map */}
             <div id="map" ref={mapRef}></div>
@@ -563,9 +595,8 @@ const UserDashboard = ({ onNavigate }) => {
                 <div id="dashboard-overlay" className="dashboard-panel">
                     <div className="dashboard-content glass-card large">
                         <div className="dashboard-header">
-                            <h2>📊 Admin Dashboard</h2>
+                            <h2>📊 Citizen (User) Dashboard</h2>
                             <div style={{ display: 'flex', gap: '10px' }}>
-                                <button id="load-demo-btn" className="btn-secondary" style={{ fontSize: '0.8rem' }} onClick={loadDemoData}>Load Demo Data</button>
                                 <button id="close-dashboard" onClick={() => setShowDashboardPanel(false)}><i className="fas fa-times"></i></button>
                             </div>
                         </div>
@@ -594,8 +625,11 @@ const UserDashboard = ({ onNavigate }) => {
                             <ul id="activity-feed">
                                 {complaints.slice().reverse().slice(0, 10).map((c, i) => (
                                     <li key={i} style={{ padding: "10px", borderBottom: "1px solid rgba(255,255,255,0.1)" }}>
-                                        <strong>{c.type}</strong> in {c.area} <br />
-                                        <span style={{ fontSize: '0.8rem', opacity: 0.7 }}>{new Date(c.timestamp).toLocaleTimeString()}</span>
+                                        <strong>{c.type}</strong> <span style={{ fontSize: '0.8em', color: '#aaa' }}>on {new Date(c.timestamp).toLocaleDateString()}</span><br />
+                                        <span style={{ fontSize: '0.9rem' }}>{c.area}</span>
+                                        <div style={{ fontSize: '0.75rem', opacity: 0.7, marginTop: '2px' }}>
+                                            {new Date(c.timestamp).toLocaleTimeString()}
+                                        </div>
                                     </li>
                                 ))}
                             </ul>

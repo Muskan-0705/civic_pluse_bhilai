@@ -3,7 +3,7 @@ import './AdminDashboard.css';
 import Chart from 'chart.js/auto';
 import logo from '../assets/logo.jpg';
 import { db } from '../firebase';
-import { collection, query, onSnapshot, updateDoc, doc } from 'firebase/firestore';
+import { collection, query, onSnapshot, updateDoc, doc, addDoc, serverTimestamp, orderBy, deleteDoc } from 'firebase/firestore';
 
 const AdminDashboard = ({ onNavigate }) => {
     const [activeSection, setActiveSection] = useState('overview');
@@ -18,6 +18,17 @@ const AdminDashboard = ({ onNavigate }) => {
     const [issues, setIssues] = useState([]);
     const [notifications, setNotifications] = useState([]);
     const [showNotifications, setShowNotifications] = useState(false);
+
+    // Alerts State
+    const [alerts, setAlerts] = useState([]);
+    const [newAlert, setNewAlert] = useState({
+        title: '',
+        message: '',
+        type: 'General',
+        priority: 'Normal',
+        area: 'All',
+        durationHours: 24
+    });
 
     // Refs for chart retention
     const trendChartRef = useRef(null);
@@ -47,19 +58,20 @@ const AdminDashboard = ({ onNavigate }) => {
             setIssues(allIssues);
 
             // Calculate trends and stats
-            const calculateTrend = (issues, statusFilter = null) => {
-                // Simplified trend logic (placeholders allowed)
-                return 0;
-            };
+            const now = new Date();
+            const oneWeekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
 
             const total = allIssues.length;
             const pending = allIssues.filter(i => i.status === 'Pending').length;
             const inProgress = allIssues.filter(i => i.status === 'In Progress').length;
             const resolved = allIssues.filter(i => i.status === 'Resolved').length;
 
+            // Simple trend: active this week vs total? 
+            // For now, setting trends to 0 to avoid fake data unless we implement historical snapshotting
+
             setStats({
                 total,
-                totalTrend: 5, // Mock trend
+                totalTrend: 0,
                 pending,
                 pendingTrend: 0,
                 inProgress,
@@ -77,6 +89,60 @@ const AdminDashboard = ({ onNavigate }) => {
         return () => unsubscribe();
     }, []);
 
+    // Fetch Alerts
+    useEffect(() => {
+        const q = query(collection(db, "alerts"), orderBy("createdAt", "desc"));
+        const unsubscribe = onSnapshot(q, (snapshot) => {
+            const loadedAlerts = snapshot.docs.map(doc => ({
+                id: doc.id,
+                ...doc.data()
+            }));
+            setAlerts(loadedAlerts);
+        }, (error) => {
+            console.error("Error fetching alerts:", error);
+        });
+        return () => unsubscribe();
+    }, []);
+
+    const handleCreateAlert = async (e) => {
+        e.preventDefault();
+        try {
+            const endTime = new Date();
+            endTime.setHours(endTime.getHours() + parseInt(newAlert.durationHours));
+
+            await addDoc(collection(db, "alerts"), {
+                ...newAlert,
+                createdAt: serverTimestamp(),
+                createdBy: 'Admin',
+                isActive: true,
+                endTime: endTime.toISOString()
+            });
+
+            setNewAlert({
+                title: '',
+                message: '',
+                type: 'General',
+                priority: 'Normal',
+                area: 'All',
+                durationHours: 24
+            });
+            alert("Announcement/Alert Published!");
+        } catch (error) {
+            console.error("Error creating alert:", error);
+            alert("Failed to publish alert.");
+        }
+    };
+
+    const handleDeleteAlert = async (id) => {
+        if (window.confirm("Are you sure you want to delete this alert?")) {
+            try {
+                await deleteDoc(doc(db, "alerts", id));
+            } catch (error) {
+                console.error("Error deleting alert:", error);
+            }
+        }
+    };
+
     // Initialize Charts
     useEffect(() => {
         if (activeSection === 'overview' && trendChartRef.current && distributionChartRef.current && issues.length > 0) {
@@ -84,29 +150,60 @@ const AdminDashboard = ({ onNavigate }) => {
             if (trendChartInstance.current) trendChartInstance.current.destroy();
             if (distributionChartInstance.current) distributionChartInstance.current.destroy();
 
+            // Process Data for Trend Chart (Last 7 Days)
+            const last7Days = [...Array(7)].map((_, i) => {
+                const d = new Date();
+                d.setDate(d.getDate() - (6 - i));
+                return d.toLocaleDateString('en-US', { weekday: 'short' });
+            });
+
+            const dayCounts = {
+                'Water Supply': [0, 0, 0, 0, 0, 0, 0],
+                'Power Cut': [0, 0, 0, 0, 0, 0, 0],
+                'Drain Overflow': [0, 0, 0, 0, 0, 0, 0]
+            };
+
+            issues.forEach(issue => {
+                const issueDate = new Date(issue.rawTimestamp);
+                const today = new Date();
+                const diffTime = Math.abs(today - issueDate);
+                const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+
+                if (diffDays <= 7) {
+                    // Find index (0-6)
+                    // Simplified: just match day name or mock for now? 
+                    // Better: map to last7Days array index
+                    const dayName = issueDate.toLocaleDateString('en-US', { weekday: 'short' });
+                    const index = last7Days.indexOf(dayName);
+                    if (index !== -1 && dayCounts[issue.type]) {
+                        dayCounts[issue.type][index]++;
+                    }
+                }
+            });
+
             // Trend Chart
             trendChartInstance.current = new Chart(trendChartRef.current, {
                 type: 'line',
                 data: {
-                    labels: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
+                    labels: last7Days,
                     datasets: [
                         {
                             label: 'Water',
-                            data: [0, 0, 0, 0, 0, 0, 0],
+                            data: dayCounts['Water Supply'],
                             borderColor: '#0ea5e9',
                             backgroundColor: 'rgba(14, 165, 233, 0.1)',
                             tension: 0.4
                         },
                         {
                             label: 'Power',
-                            data: [0, 0, 0, 0, 0, 0, 0],
+                            data: dayCounts['Power Cut'],
                             borderColor: '#f59e0b',
                             backgroundColor: 'rgba(245, 158, 11, 0.1)',
                             tension: 0.4
                         },
                         {
                             label: 'Drain',
-                            data: [0, 0, 0, 0, 0, 0, 0],
+                            data: dayCounts['Drain Overflow'],
                             borderColor: '#14b8a6',
                             backgroundColor: 'rgba(20, 184, 166, 0.1)',
                             tension: 0.4
@@ -164,14 +261,24 @@ const AdminDashboard = ({ onNavigate }) => {
             if (monthlyChartInstance.current) monthlyChartInstance.current.destroy();
             if (resolutionChartInstance.current) resolutionChartInstance.current.destroy();
 
+            // Calculate Monthly Data
+            const monthCounts = new Array(12).fill(0);
+            issues.forEach(issue => {
+                const d = new Date(issue.rawTimestamp);
+                monthCounts[d.getMonth()]++;
+            });
+            // Slice to current Month or just show first 6? 
+            // Dashboard shows Jan-Jun labels hardcoded, let's fix labels too
+            const monthLabels = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
             // Monthly Chart
             monthlyChartInstance.current = new Chart(monthlyChartRef.current, {
                 type: 'bar',
                 data: {
-                    labels: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun'],
+                    labels: monthLabels,
                     datasets: [{
                         label: 'Issues Reported',
-                        data: [0, 0, 0, 0, 0, 0],
+                        data: monthCounts,
                         backgroundColor: '#0ea5e9',
                         borderRadius: 4
                     }]
@@ -187,19 +294,40 @@ const AdminDashboard = ({ onNavigate }) => {
                 }
             });
 
-            // Resolution Chart
+            // Resolution Chart -> REPLACED with "Status Reports by Date" (since we have status and date)
+            // Group by Date + Status? Or just Status Split?
+            // Let's do Monthly Status Distribution (Pending vs Resolved)
+            const resolvedCounts = new Array(12).fill(0);
+            const pendingCounts = new Array(12).fill(0);
+
+            issues.forEach(issue => {
+                const d = new Date(issue.rawTimestamp);
+                if (issue.status === 'Resolved') resolvedCounts[d.getMonth()]++;
+                else pendingCounts[d.getMonth()]++;
+            });
+
             resolutionChartInstance.current = new Chart(resolutionChartRef.current, {
                 type: 'line',
                 data: {
-                    labels: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun'],
-                    datasets: [{
-                        label: 'Avg Resolution Time (Hrs)',
-                        data: [0, 0, 0, 0, 0, 0],
-                        borderColor: '#22c55e',
-                        backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                        tension: 0.4,
-                        fill: true
-                    }]
+                    labels: monthLabels,
+                    datasets: [
+                        {
+                            label: 'Resolved Issues',
+                            data: resolvedCounts,
+                            borderColor: '#22c55e',
+                            backgroundColor: 'rgba(34, 197, 94, 0.1)',
+                            tension: 0.4,
+                            fill: true
+                        },
+                        {
+                            label: 'Pending/Active',
+                            data: pendingCounts,
+                            borderColor: '#ef4444',
+                            backgroundColor: 'rgba(239, 68, 68, 0.1)',
+                            tension: 0.4,
+                            fill: true
+                        }
+                    ]
                 },
                 options: {
                     responsive: true,
@@ -216,7 +344,7 @@ const AdminDashboard = ({ onNavigate }) => {
             if (monthlyChartInstance.current) monthlyChartInstance.current.destroy();
             if (resolutionChartInstance.current) resolutionChartInstance.current.destroy();
         }
-    }, [activeSection]);
+    }, [activeSection, issues]);
 
     // Initialize Map (Google Maps)
     useEffect(() => {
@@ -228,41 +356,27 @@ const AdminDashboard = ({ onNavigate }) => {
                     { elementType: "geometry", stylers: [{ color: "#242f3e" }] },
                     { elementType: "labels.text.stroke", stylers: [{ color: "#242f3e" }] },
                     { elementType: "labels.text.fill", stylers: [{ color: "#746855" }] },
-                    { featureType: "administrative.locality", elementType: "labels.text.fill", stylers: [{ color: "#d59563" }] },
-                    { featureType: "poi", elementType: "labels.text.fill", stylers: [{ color: "#d59563" }] },
-                    { featureType: "poi.park", elementType: "geometry", stylers: [{ color: "#263c3f" }] },
-                    { featureType: "poi.park", elementType: "labels.text.fill", stylers: [{ color: "#6b9a76" }] },
-                    { featureType: "road", elementType: "geometry", stylers: [{ color: "#38414e" }] },
-                    { featureType: "road", elementType: "geometry.stroke", stylers: [{ color: "#212a37" }] },
-                    { featureType: "road", elementType: "labels.text.fill", stylers: [{ color: "#9ca5b3" }] },
-                    { featureType: "road.highway", elementType: "geometry", stylers: [{ color: "#746855" }] },
-                    { featureType: "road.highway", elementType: "geometry.stroke", stylers: [{ color: "#1f2835" }] },
-                    { featureType: "road.highway", elementType: "labels.text.fill", stylers: [{ color: "#f3d19c" }] },
-                    { featureType: "water", elementType: "geometry", stylers: [{ color: "#17263c" }] },
-                    { featureType: "water", elementType: "labels.text.fill", stylers: [{ color: "#515c6d" }] },
-                    { featureType: "water", elementType: "labels.text.stroke", stylers: [{ color: "#17263c" }] }
+                    { featureType: "administrative.locality", elementType: "labels.text.fill", stylers: [{ color: "#d59563" }] }
                 ]
             });
 
             // Add markers
             issues.forEach(issue => {
-                // Random offset for demo if no real coordinates
-                const lat = 21.1938 + (Math.random() - 0.5) * 0.1;
-                const lng = 81.3509 + (Math.random() - 0.5) * 0.1;
-
-                new window.google.maps.Marker({
-                    position: { lat, lng },
-                    map: map,
-                    title: issue.type,
-                    icon: {
-                        path: window.google.maps.SymbolPath.CIRCLE,
-                        scale: 5,
-                        fillColor: issue.type === 'Power Cut' ? '#f59e0b' : issue.type === 'Drain Overflow' ? '#14b8a6' : '#06b6d4',
-                        fillOpacity: 1,
-                        strokeColor: '#ffffff',
-                        strokeWeight: 1
-                    }
-                });
+                if (issue.lat && issue.lng) {
+                    new window.google.maps.Marker({
+                        position: { lat: issue.lat, lng: issue.lng },
+                        map: map,
+                        title: issue.type,
+                        icon: {
+                            path: window.google.maps.SymbolPath.CIRCLE,
+                            scale: 5,
+                            fillColor: issue.type === 'Power Cut' ? '#f59e0b' : issue.type === 'Drain Overflow' ? '#14b8a6' : '#06b6d4',
+                            fillOpacity: 1,
+                            strokeColor: '#ffffff',
+                            strokeWeight: 1
+                        }
+                    });
+                }
             });
         }
     }, [activeSection, issues]);
@@ -335,6 +449,10 @@ const AdminDashboard = ({ onNavigate }) => {
 
                     <div className="nav-section">
                         <div className="nav-section-title">Admin</div>
+                        <button className={`nav-item ${activeSection === 'alerts' ? 'active' : ''}`} onClick={() => setActiveSection('alerts')}>
+                            <i className="fas fa-bullhorn"></i>
+                            <span>Announcements</span>
+                        </button>
                         <button className={`nav-item ${activeSection === 'users' ? 'active' : ''}`} onClick={() => setActiveSection('users')}>
                             <i className="fas fa-users"></i>
                             <span>User Reports</span>
@@ -616,35 +734,13 @@ const AdminDashboard = ({ onNavigate }) => {
                                     </div>
                                 </div>
                                 <div className="chart-card">
-                                    <div className="chart-header">Resolution Time</div>
+                                    <div className="chart-header">Resolution Status</div>
                                     <div className="chart-container">
                                         <canvas ref={resolutionChartRef}></canvas>
                                     </div>
                                 </div>
                             </div>
-                            <div className="table-card">
-                                <div className="table-header">
-                                    <h3 className="table-title">Detailed Analytics Report</h3>
-                                    <div className="table-actions">
-                                        <button className="btn btn-secondary">
-                                            <i className="fas fa-calendar"></i>
-                                            Date Range
-                                        </button>
-                                        <button className="btn btn-secondary">
-                                            <i className="fas fa-file-excel"></i>
-                                            Export to Excel
-                                        </button>
-                                        <button className="btn btn-secondary">
-                                            <i className="fas fa-file-pdf"></i>
-                                            Export to PDF
-                                        </button>
-                                    </div>
-                                </div>
-                                <div style={{ padding: '2rem', textAlign: 'center', color: '#94a3b8' }}>
-                                    <i className="fas fa-chart-line" style={{ fontSize: '4rem', marginBottom: '1rem', opacity: 0.3 }}></i>
-                                    <p>Select date range and export format to generate analytics report</p>
-                                </div>
-                            </div>
+
                         </div>
                     )}
 
@@ -748,44 +844,205 @@ const AdminDashboard = ({ onNavigate }) => {
                         </div>
                     )}
 
+
+                    {/* ALERTS SECTION */}
+                    {activeSection === 'alerts' && (
+                        <div id="alerts-section" className="content-section">
+                            <div className="charts-container" style={{ gridTemplateColumns: '1fr 1fr' }}>
+                                {/* Create Alert Form */}
+                                <div className="chart-card">
+                                    <div className="chart-header">Create Announcement</div>
+                                    <form onSubmit={handleCreateAlert} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                                        <div>
+                                            <label style={{ display: 'block', color: '#94a3b8', fontSize: '0.875rem', marginBottom: '0.5rem' }}>Title</label>
+                                            <input
+                                                type="text"
+                                                required
+                                                className="w-full bg-slate-700/50 border border-slate-600 rounded px-3 py-2 text-white outline-none focus:border-cyan-500"
+                                                value={newAlert.title}
+                                                onChange={e => setNewAlert({ ...newAlert, title: e.target.value })}
+                                                placeholder="e.g. Water Supply Maintenance"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label style={{ display: 'block', color: '#94a3b8', fontSize: '0.875rem', marginBottom: '0.5rem' }}>Message</label>
+                                            <textarea
+                                                required
+                                                rows="3"
+                                                className="w-full bg-slate-700/50 border border-slate-600 rounded px-3 py-2 text-white outline-none focus:border-cyan-500"
+                                                value={newAlert.message}
+                                                onChange={e => setNewAlert({ ...newAlert, message: e.target.value })}
+                                                placeholder="Details about the announcement..."
+                                            ></textarea>
+                                        </div>
+                                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+                                            <div>
+                                                <label style={{ display: 'block', color: '#94a3b8', fontSize: '0.875rem', marginBottom: '0.5rem' }}>Type</label>
+                                                <select
+                                                    className="w-full bg-slate-700/50 border border-slate-600 rounded px-3 py-2 text-white outline-none focus:border-cyan-500"
+                                                    value={newAlert.type}
+                                                    onChange={e => setNewAlert({ ...newAlert, type: e.target.value })}
+                                                >
+                                                    <option value="General">General</option>
+                                                    <option value="Water">Water Supply</option>
+                                                    <option value="Power">Power Cut</option>
+                                                    <option value="Emergency">Emergency</option>
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label style={{ display: 'block', color: '#94a3b8', fontSize: '0.875rem', marginBottom: '0.5rem' }}>Priority</label>
+                                                <select
+                                                    className="w-full bg-slate-700/50 border border-slate-600 rounded px-3 py-2 text-white outline-none focus:border-cyan-500"
+                                                    value={newAlert.priority}
+                                                    onChange={e => setNewAlert({ ...newAlert, priority: e.target.value })}
+                                                >
+                                                    <option value="Normal">Normal</option>
+                                                    <option value="High">High</option>
+                                                    <option value="Critical">Critical</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+                                            <div>
+                                                <label style={{ display: 'block', color: '#94a3b8', fontSize: '0.875rem', marginBottom: '0.5rem' }}>Area</label>
+                                                <select
+                                                    className="w-full bg-slate-700/50 border border-slate-600 rounded px-3 py-2 text-white outline-none focus:border-cyan-500"
+                                                    value={newAlert.area}
+                                                    onChange={e => setNewAlert({ ...newAlert, area: e.target.value })}
+                                                >
+                                                    <option value="All">All Areas</option>
+                                                    <option value="Sector 6">Sector 6</option>
+                                                    <option value="Sector 10">Sector 10</option>
+                                                    <option value="Civic Centre">Civic Centre</option>
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label style={{ display: 'block', color: '#94a3b8', fontSize: '0.875rem', marginBottom: '0.5rem' }}>Duration (Hrs)</label>
+                                                <input
+                                                    type="number"
+                                                    min="1"
+                                                    className="w-full bg-slate-700/50 border border-slate-600 rounded px-3 py-2 text-white outline-none focus:border-cyan-500"
+                                                    value={newAlert.durationHours}
+                                                    onChange={e => setNewAlert({ ...newAlert, durationHours: e.target.value })}
+                                                />
+                                            </div>
+                                        </div>
+                                        <button type="submit" className="btn btn-primary" style={{ background: '#06b6d4', color: 'white', marginTop: '1rem', justifySelf: 'start' }}>
+                                            Publish Announcement
+                                        </button>
+                                    </form>
+                                </div>
+
+                                {/* Active Alerts List */}
+                                <div className="chart-card">
+                                    <div className="chart-header">Active Announcements ({alerts.length})</div>
+                                    <div className="table-wrapper" style={{ maxHeight: '500px', overflowY: 'auto' }}>
+                                        {alerts.length === 0 ? (
+                                            <p style={{ color: '#64748b', textAlign: 'center', padding: '2rem' }}>No active announcements</p>
+                                        ) : (
+                                            <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                                                {alerts.map(alert => (
+                                                    <div key={alert.id} style={{
+                                                        padding: '1rem',
+                                                        borderRadius: '8px',
+                                                        background: 'rgba(51, 65, 85, 0.3)',
+                                                        borderLeft: `4px solid ${alert.priority === 'Critical' ? '#ef4444' : alert.priority === 'High' ? '#f59e0b' : '#3b82f6'}`
+                                                    }}>
+                                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start' }}>
+                                                            <h4 style={{ color: 'white', fontWeight: '600', marginBottom: '0.25rem' }}>{alert.title}</h4>
+                                                            <button onClick={() => handleDeleteAlert(alert.id)} style={{ color: '#ef4444', background: 'transparent', border: 'none', cursor: 'pointer' }}>
+                                                                <i className="fas fa-trash"></i>
+                                                            </button>
+                                                        </div>
+                                                        <p style={{ color: '#cbd5e1', fontSize: '0.875rem', marginBottom: '0.5rem' }}>{alert.message}</p>
+                                                        <div style={{ display: 'flex', gap: '0.75rem', fontSize: '0.75rem', color: '#94a3b8' }}>
+                                                            <span><i className="fas fa-bullhorn"></i> {alert.type}</span>
+                                                            <span><i className="fas fa-map-marker-alt"></i> {alert.area}</span>
+                                                            <span><i className="fas fa-clock"></i> Exp: {new Date(alert.endTime).toLocaleDateString()}</span>
+                                                        </div>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
                     {/* USERS SECTION */}
                     {activeSection === 'users' && (
                         <div id="users-section" className="content-section">
-                            <div className="stats-grid" style={{ marginBottom: '1.5rem' }}>
-                                <div className="stat-card">
-                                    <div className="stat-info">
-                                        <h3>Active Users</h3>
-                                        <div className="stat-value">-</div>
-                                    </div>
-                                    <div className="stat-icon blue">
-                                        <i className="fas fa-users"></i>
-                                    </div>
-                                </div>
-                                <div className="stat-card">
-                                    <div className="stat-info">
-                                        <h3>Reports Today</h3>
-                                        <div className="stat-value">{stats.reportsToday}</div>
-                                    </div>
-                                    <div className="stat-icon green">
-                                        <i className="fas fa-file-alt"></i>
-                                    </div>
-                                </div>
-                            </div>
-                            <div className="table-card">
-                                <div className="table-header">
-                                    <h3 className="table-title">User Activity Log</h3>
-                                    <div className="table-actions">
-                                        <button className="btn btn-secondary">
-                                            <i className="fas fa-search"></i>
-                                            Search Users
-                                        </button>
-                                    </div>
-                                </div>
-                                <div style={{ padding: '2rem', textAlign: 'center', color: '#94a3b8' }}>
-                                    <i className="fas fa-users" style={{ fontSize: '4rem', marginBottom: '1rem', opacity: 0.3 }}></i>
-                                    <p>User management and activity tracking coming soon</p>
-                                </div>
-                            </div>
+                            {(() => {
+                                // Calculate Unique Users logic
+                                const uniqueUsers = [...new Set(issues.map(i => i.userEmail))].filter(Boolean);
+
+                                return (
+                                    <>
+                                        <div className="stats-grid" style={{ marginBottom: '1.5rem' }}>
+                                            <div className="stat-card">
+                                                <div className="stat-info">
+                                                    <h3>Active Users</h3>
+                                                    <div className="stat-value">{uniqueUsers.length}</div>
+                                                </div>
+                                                <div className="stat-icon blue">
+                                                    <i className="fas fa-users"></i>
+                                                </div>
+                                            </div>
+                                            <div className="stat-card">
+                                                <div className="stat-info">
+                                                    <h3>Reports Today</h3>
+                                                    <div className="stat-value">{stats.reportsToday}</div>
+                                                </div>
+                                                <div className="stat-icon green">
+                                                    <i className="fas fa-file-alt"></i>
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div className="table-card">
+                                            <div className="table-header">
+                                                <h3 className="table-title">User Activity Log</h3>
+                                                <div className="table-actions">
+                                                    <button className="btn btn-secondary">
+                                                        <i className="fas fa-search"></i>
+                                                        Search Users
+                                                    </button>
+                                                </div>
+                                            </div>
+                                            <div className="table-wrapper">
+                                                <table>
+                                                    <thead>
+                                                        <tr>
+                                                            <th>User Email</th>
+                                                            <th>Total Reports</th>
+                                                            <th>Last Active</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody>
+                                                        {uniqueUsers.map((email, idx) => {
+                                                            const userReports = issues.filter(i => i.userEmail === email);
+                                                            const lastReport = userReports.sort((a, b) => new Date(b.rawTimestamp) - new Date(a.rawTimestamp))[0];
+
+                                                            return (
+                                                                <tr key={idx}>
+                                                                    <td style={{ color: '#e2e8f0', fontWeight: 500 }}>{email}</td>
+                                                                    <td><span className="badge pending">{userReports.length} Reports</span></td>
+                                                                    <td>{lastReport ? lastReport.date : 'N/A'}</td>
+                                                                </tr>
+                                                            )
+                                                        })}
+                                                        {uniqueUsers.length === 0 && (
+                                                            <tr>
+                                                                <td colSpan="3" style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>No active users found.</td>
+                                                            </tr>
+                                                        )}
+                                                    </tbody>
+                                                </table>
+                                            </div>
+                                        </div>
+                                    </>
+                                )
+                            })()}
                         </div>
                     )}
 
