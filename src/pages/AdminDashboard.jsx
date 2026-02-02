@@ -32,7 +32,7 @@ const AdminDashboard = ({ onNavigate }) => {
     const [searchTerm, setSearchTerm] = useState('');
     const [debouncedSearch, setDebouncedSearch] = useState('');
 
-    const { currentUser } = useAuth();
+    const { currentUser, logout } = useAuth();
     const { settings, saveSettings, loading: settingsLoading } = useAdminSettings();
     const [localSettings, setLocalSettings] = useState({ itemsPerPage: 10, emailAlerts: true, repeatedAlerts: true });
 
@@ -559,10 +559,15 @@ const AdminDashboard = ({ onNavigate }) => {
         }
     }, [activeSection, issues]);
 
-    const handleLogout = () => {
-        sessionStorage.removeItem('isLoggedIn');
-        sessionStorage.removeItem('userRole');
-        onNavigate('login');
+    const handleLogout = async () => {
+        try {
+            await logout(); // Real Firebase Logout
+            sessionStorage.removeItem('isLoggedIn'); // Keep for legacy if needed
+            sessionStorage.removeItem('userRole');
+            onNavigate('login');
+        } catch (error) {
+            console.error("Logout failed", error);
+        }
     };
 
     // Helper to get Issues for tables

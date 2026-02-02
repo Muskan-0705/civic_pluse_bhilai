@@ -5,7 +5,7 @@ import logo from '../assets/logo.jpg';
 import { LogOut } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { db } from '../firebase';
-import { collection, addDoc, query, where, onSnapshot, serverTimestamp } from 'firebase/firestore';
+import { collection, addDoc, query, where, onSnapshot, serverTimestamp, orderBy } from 'firebase/firestore';
 import { useUserLocation } from '../hooks/useUserLocation';
 import useSpeechToText from '../hooks/useSpeechToText';
 import MapLegend from '../components/dashboard/MapLegend';
@@ -103,41 +103,43 @@ const UserDashboard = ({ onNavigate }) => {
 
     // --- NOTIFICATION LISTENER ---
     useEffect(() => {
-        const q = query(collection(db, "announcements"), where("isActive", "==", true));
+        // Fetch all announcements and filter client-side to match AdminDashboard behavior & avoid index issues
+        const q = query(collection(db, "announcements"), orderBy("createdAt", "desc"));
         const unsubscribe = onSnapshot(q, (snapshot) => {
             const now = new Date();
+
+            // Standardize User Area for matching (Normalize against Admin default Areas)
+            // If user behaves as "Sector 6, Bhilai", we want to match "Sector 6"
+            // If Admin targets "Sector 6", we want to match user at "Sector 6" or "Sector 6, Bhilai"
+            let normalizedUserArea = (currentAreaName || '').toLowerCase().trim();
+
             const relevantDocs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }))
                 .filter(ann => {
+                    // Active Check (Explicitly filter out false, allow undefined if legacy)
+                    if (ann.isActive === false) return false;
+
                     // Expiration Check
                     if (ann.expiresAt && new Date(ann.expiresAt) < now) return false;
 
-                    // Area Check logic
-                    const annArea = (ann.area || '').toLowerCase().trim();
-                    const userArea = (currentAreaName || '').toLowerCase().trim();
-
-                    // 1. Global / All Areas check
-                    if (annArea.includes('all')) return true;
-
-                    // 2. If user location unknown, show EVERYTHING to ensure they don't miss out (Fallback)
-                    if (!userArea) return true;
-
-                    // 3. Fuzzy match (Bidirectional)
-                    // e.g. "Sector 6" matches "Sector 6, Bhilai" AND "Sector 6" matches "Sector 6"
-                    return userArea.includes(annArea) || annArea.includes(userArea);
+                    // GLOBAL BROADCAST: All users receive all announcements
+                    return true;
                 });
 
-            // Sort by Priority (High first) then Time
+            // Local Sort by Priority (High first) - stable sort
             relevantDocs.sort((a, b) => {
                 const pMap = { 'High': 3, 'Normal': 2, 'Low': 1 };
                 if (pMap[b.priority] !== pMap[a.priority]) return pMap[b.priority] - pMap[a.priority];
-                return new Date(b.createdAt) - new Date(a.createdAt);
+                return 0; // Maintain createdAt order from query
             });
 
             setNotifications(relevantDocs);
 
-            // Check for High Priority Banner
+            // Check for High Priority Banner (only show if not dismissed this session)
             const highPri = relevantDocs.find(n => n.priority === 'High');
-            setHighPriorityAlert(highPri || null);
+            // Only set if different to avoid loop, and check dismissal if you add that later
+            if (highPri?.id !== highPriorityAlert?.id) {
+                setHighPriorityAlert(highPri || null);
+            }
 
         }, (err) => console.error("Notification Error:", err));
 

@@ -11,10 +11,39 @@ import About from './pages/About';
 import UserDashboard from './pages/UserDashboard';
 import AdminDashboard from './pages/AdminDashboard'; // Import AdminDashboard
 
+import { useAuth } from './context/AuthContext';
+
 function App() {
-  const [currentPage, setCurrentPage] = useState('home'); // home, about, login, signup, dashboard, admin
+  // Initialize from LocalStorage or default to 'home'
+  const [currentPage, setCurrentPage] = useState(() => {
+    return localStorage.getItem('civic_page') || 'home';
+  });
+
+  const { currentUser, loading } = useAuth();
+
+  // Persist Page State
+  React.useEffect(() => {
+    localStorage.setItem('civic_page', currentPage);
+  }, [currentPage]);
+
+  // Auth Protection & Redirects
+  React.useEffect(() => {
+    if (!loading) {
+      if (!currentUser && (currentPage === 'dashboard' || currentPage === 'admin')) {
+        setCurrentPage('login');
+      }
+    }
+  }, [currentUser, loading, currentPage]);
 
   const renderPage = () => {
+    if (loading) {
+      return (
+        <div className="flex items-center justify-center min-h-screen bg-slate-950 text-white">
+          <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-cyan-500"></div>
+        </div>
+      );
+    }
+
     switch (currentPage) {
       case 'home':
         return (
@@ -42,17 +71,17 @@ function App() {
           </motion.div>
         );
       case 'dashboard':
-        return (
+        return (currentUser ? (
           <motion.div key="dashboard" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
             <UserDashboard onNavigate={setCurrentPage} />
           </motion.div>
-        );
+        ) : null);
       case 'admin':
-        return (
+        return (currentUser ? (
           <motion.div key="admin" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
             <AdminDashboard onNavigate={setCurrentPage} />
           </motion.div>
-        );
+        ) : null);
       default:
         return <Hero onNavigate={setCurrentPage} />;
     }
